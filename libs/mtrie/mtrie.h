@@ -8,8 +8,6 @@
 #include "../BitOp/bitmap.h"
 #include "../gluethread/glthread.h"
 
-typedef struct stack Stack_t;
-
 #pragma pack (push,8)
 
 typedef struct mtrie_node_ {
@@ -23,7 +21,6 @@ typedef struct mtrie_node_ {
 	/* list of all leaf nodes in mtrie. Provided to ease a linear walk over all leaves */
 	glthread_t list_glue; 
     void *data;
-	bitmap_t stacked_prefix;
 	/* Stats for analysis */
 	uint32_t n_backtracks;
 	uint32_t n_comparisons;
@@ -37,7 +34,6 @@ typedef struct mtrie_ {
     mtrie_node_t *root;
     uint16_t N; // No of nodes;
 	uint16_t prefix_len;
-	Stack_t *stack;
 	/* linear List of all leaf nodes in mtrie*/
 	glthread_t list_head;
 	app_data_free_cbk free_cbk;
@@ -65,7 +61,9 @@ mtrie_insert_prefix (mtrie_t *mtrie,
 mtrie_node_t *mtrie_create_new_node(uint16_t prefix_len);
 void init_mtrie(mtrie_t *mtrie, uint16_t prefix_len, app_data_free_cbk);
 mtrie_node_t *mtrie_longest_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix);
-mtrie_node_t *mtrie_exact_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix, bitmap_t *wildcard);
+mtrie_node_t *mtrie_exact_prefix_match_search(mtrie_t *mtrie,
+					      bitmap_t *prefix,
+					      bitmap_t *wildcard);
 
 mtrie_ops_result_code_t
 mtrie_delete_prefix (mtrie_t *mtrie, bitmap_t *prefix, bitmap_t *wildcard, void **app_data) ;

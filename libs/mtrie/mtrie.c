@@ -5,8 +5,20 @@
 #include <stdbool.h>
 #include <arpa/inet.h> /*for inet_ntop & inet_pton*/
 #include "mtrie.h"
-#include "../stack/stack.h"
 #include "../LinuxMemoryManager/uapi_mm.h"
+
+#define MTRIE_LOOKUP_STACK_DEPTH 32
+
+typedef struct mtrie_lookup_stack_entry_ {
+	mtrie_node_t *node;
+	bitmap_t stacked_prefix;
+} mtrie_lookup_stack_entry_t;
+
+typedef struct mtrie_lookup_stack_ {
+	int top;
+	uint16_t prefix_len;
+	mtrie_lookup_stack_entry_t entry[MTRIE_LOOKUP_STACK_DEPTH];
+} mtrie_lookup_stack_t;
 
 static uint16_t node_id = 1;
 
@@ -69,7 +81,6 @@ static void
 
     bitmap_free_internal(&node->prefix);
     bitmap_free_internal(&node->wildcard);
-    bitmap_free_internal(&node->stacked_prefix);
     remove_glthread(&node->list_glue );
     free(node);
     mtrie->N--;
@@ -83,7 +94,6 @@ mtrie_create_new_node (uint16_t prefix_len) {
     node->node_id = mtrie_get_new_node_id();
     bitmap_init(&node->prefix, prefix_len);
     bitmap_init(&node->wildcard, prefix_len);
-    bitmap_init(&node->stacked_prefix, prefix_len);
     return node;
 }
 
@@ -261,36 +271,118 @@ init_mtrie(mtrie_t *mtrie, uint16_t prefix_len, app_data_free_cbk free_cbk) {
     assert(!mtrie->root);
     mtrie->root = mtrie_create_new_node(prefix_len);
     mtrie->N = 1;
-    mtrie->stack = get_new_stack();
     init_glthread(&mtrie->list_head);
     mtrie->prefix_len = prefix_len;
     mtrie->free_cbk = free_cbk ? free_cbk : NULL;
 }
 
-static inline void 
-stack_push_node (Stack_t *stack, mtrie_node_t *node, bitmap_t *prefix) {
-                                    
-    if (!node) return;
-    bitmap_fast_copy(prefix, &node->stacked_prefix, prefix->next);
-    push(stack , (void *)node);
+static void
+mtrie_lookup_stack_init(mtrie_lookup_stack_t *stack, uint16_t prefix_len)
+{
+    int i;
+
+    if (!stack) {
+        return;
+    }
+
+    memset(stack, 0, sizeof(*stack));
+    stack->top = -1;
+    stack->prefix_len = prefix_len;
+
+    for (i = 0; i < MTRIE_LOOKUP_STACK_DEPTH; i++) {
+        bitmap_init(&stack->entry[i].stacked_prefix, prefix_len);
+        stack->entry[i].node = NULL;
+    }
+}
+
+static void
+mtrie_lookup_stack_destroy(mtrie_lookup_stack_t *stack)
+{
+    int i;
+
+    if (!stack) {
+        return;
+    }
+
+    for (i = 0; i < MTRIE_LOOKUP_STACK_DEPTH; i++) {
+        bitmap_free_internal(&stack->entry[i].stacked_prefix);
+        stack->entry[i].node = NULL;
+    }
+
+    memset(stack, 0, sizeof(*stack));
+    stack->top = -1;
+}
+
+static void
+mtrie_lookup_stack_reset(mtrie_lookup_stack_t *stack)
+{
+    if (!stack) {
+        return;
+    }
+
+    stack->top = -1;
+}
+
+static void
+mtrie_lookup_stack_push(mtrie_lookup_stack_t *stack,
+			mtrie_node_t *node,
+			bitmap_t *prefix)
+{
+    mtrie_lookup_stack_entry_t *slot;
+
+    if (!stack || !node) {
+        return;
+    }
+
+    assert(stack->top < (MTRIE_LOOKUP_STACK_DEPTH - 1));
+
+    stack->top++;
+    slot = &stack->entry[stack->top];
+    slot->node = node;
+    bitmap_fast_copy(prefix, &slot->stacked_prefix, prefix->next);
+}
+
+static mtrie_node_t *
+mtrie_lookup_stack_pop(mtrie_lookup_stack_t *stack, bitmap_t *prefix)
+{
+    mtrie_lookup_stack_entry_t *slot;
+    mtrie_node_t *node;
+
+    if (!stack || stack->top < 0) {
+        return NULL;
+    }
+
+    slot = &stack->entry[stack->top];
+    node = slot->node;
+    if (node && prefix) {
+        bitmap_fast_copy(&slot->stacked_prefix, prefix, slot->stacked_prefix.next);
+    }
+    slot->node = NULL;
+    stack->top--;
+    return node;
 }
 
 /* A fn to search a given prefix in the mtrie as per the longest preffix match rule. 
 Returns NULL if match is not found, else returns the leaf node if match succeeds. The leaf node
 contains the data to be used by application. IT could be Route or ACL */
-mtrie_node_t *
-mtrie_longest_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix) {
+static mtrie_node_t *
+mtrie_longest_prefix_match_search_impl(mtrie_t *mtrie,
+				       bitmap_t *prefix,
+				       mtrie_lookup_stack_t *lookup_stack)
+{
 
-    uint32_t n_back_tracks = 0, 
+    uint32_t n_back_tracks = 0,
                   n_comparisons = 0;
     mtrie_node_t *node, *next_node;
-    
-    reset_stack(mtrie->stack);
+
+    assert(lookup_stack);
+    mtrie_lookup_stack_reset(lookup_stack);
 
     node = mtrie->root->child[bitmap_at(prefix, 0) ? ONE : ZERO];
 
     if (node) {
-        stack_push_node(mtrie->stack, mtrie->root->child[DONT_CARE], prefix);
+        mtrie_lookup_stack_push(lookup_stack,
+				mtrie->root->child[DONT_CARE], prefix);
     }
     else {
         node = mtrie->root->child[DONT_CARE];
@@ -301,17 +393,16 @@ mtrie_longest_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix) {
     while(true) {
 
         n_comparisons++;
-        if (!bitmap_prefix_match(prefix, &node->prefix, 
+        if (!bitmap_prefix_match(prefix, &node->prefix,
                                                  &node->wildcard, node->prefix_len)) {
 
-            node = (mtrie_node_t *)pop(mtrie->stack);
+            node = mtrie_lookup_stack_pop(lookup_stack, prefix);
 
             if (node) {
 
                 n_back_tracks++;
-                bitmap_fast_copy(&node->stacked_prefix, prefix, node->stacked_prefix.next);
-                bitmap_reset(&node->stacked_prefix);
-                stack_push_node(mtrie->stack, mtrie->root->child[DONT_CARE], prefix);
+                mtrie_lookup_stack_push(lookup_stack,
+					mtrie->root->child[DONT_CARE], prefix);
                 continue;
             }
             return NULL;
@@ -332,7 +423,8 @@ mtrie_longest_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix) {
         next_node = node->child[bitmap_at(prefix, 0) ? ONE : ZERO];
 
         if (next_node) {
-            stack_push_node(mtrie->stack, node->child[DONT_CARE], prefix);
+            mtrie_lookup_stack_push(lookup_stack,
+				    node->child[DONT_CARE], prefix);
         }
         else {
             next_node = node->child[DONT_CARE];
@@ -341,6 +433,18 @@ mtrie_longest_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix) {
         if (!next_node) return NULL;
         node = next_node;
     }
+}
+
+mtrie_node_t *
+mtrie_longest_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix)
+{
+	mtrie_lookup_stack_t lookup_stack;
+	mtrie_node_t *node;
+
+	mtrie_lookup_stack_init(&lookup_stack, mtrie->prefix_len);
+	node = mtrie_longest_prefix_match_search_impl(mtrie, prefix, &lookup_stack);
+	mtrie_lookup_stack_destroy(&lookup_stack);
+	return node;
 }
 
 /* A fn To be called on node which has exactly one child. This fn is used as helper
@@ -405,8 +509,10 @@ entry from mtrie.
 Returns NULL if match is not found, else returns the leaf node if match succeeds. The leaf node
 contains the data to be used by application. IT could be Route or ACL */
 mtrie_node_t *
-mtrie_exact_prefix_match_search(mtrie_t *mtrie, bitmap_t *prefix, bitmap_t *wildcard) {
-
+mtrie_exact_prefix_match_search(mtrie_t *mtrie,
+				bitmap_t *prefix,
+				bitmap_t *wildcard)
+{
     bitmap_t prefix_dup;
     bitmap_t wildcard_dup;
     mtrie_node_t *node = mtrie->root;
@@ -494,7 +600,8 @@ mtrie_delete_prefix (mtrie_t *mtrie, bitmap_t *prefix, bitmap_t *wildcard, void 
 
     *app_data = NULL;
 
-    mtrie_node_t *node = mtrie_exact_prefix_match_search(mtrie, prefix, wildcard);
+    mtrie_node_t *node =
+	mtrie_exact_prefix_match_search(mtrie, prefix, wildcard);
 
     if (!node) {
         return MTRIE_DELETE_FAILED;
@@ -538,7 +645,6 @@ void mtrie_longest_prefix_first_traverse(mtrie_t *mtrie,
 void mtrie_destroy (mtrie_t *mtrie) {
 
     mtrie_longest_prefix_first_traverse(mtrie, mtrie_node_delete, NULL);
-    free_stack(mtrie->stack);
     assert(IS_GLTHREAD_LIST_EMPTY(&mtrie->list_head));
     mtrie->root = NULL;
 }

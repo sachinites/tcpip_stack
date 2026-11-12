@@ -1,6 +1,19 @@
 #include <cstddef>
+#include <cstring>
 #include "atomic_mtrie.h"
-#include "../stack/stack.h"
+
+#define ATOMIC_MTRIE_LOOKUP_STACK_DEPTH 32
+
+typedef struct atomic_mtrie_lookup_stack_entry_ {
+	atomic_mtrie_node_t *node;
+	bitmap_t stacked_prefix;
+} atomic_mtrie_lookup_stack_entry_t;
+
+typedef struct atomic_mtrie_lookup_stack_ {
+	int top;
+	uint16_t prefix_len;
+	atomic_mtrie_lookup_stack_entry_t entry[ATOMIC_MTRIE_LOOKUP_STACK_DEPTH];
+} atomic_mtrie_lookup_stack_t;
 
 /*
  * Memory ordering on child[] pointers (RCU-style publication):
@@ -34,7 +47,6 @@ atomic_mtrie_free_node (atomic_mtrie_node_t *node) {
     //stdlib_printf("Node Freed : %u\n", node->node_id);
     bitmap_free_internal(&node->prefix);
     bitmap_free_internal(&node->wildcard);
-    bitmap_free_internal(&node->stacked_prefix);
     delete node;
 }
 
@@ -45,7 +57,6 @@ atomic_mtrie_create_new_node (atomic_mtrie_t *mtrie) {
     atomic_mtrie_node_t *node = new atomic_mtrie_node_t;
     bitmap_init(&node->prefix, prefix_len);
     bitmap_init(&node->wildcard, prefix_len);
-    bitmap_init(&node->stacked_prefix, prefix_len);
     node->parent = NULL;
     node->child[ZERO] = NULL;
     node->child[ONE] = NULL;
@@ -209,7 +220,6 @@ atomic_mtrie_init(atomic_mtrie_t *mtrie, uint16_t prefix_len) {
     mtrie->prefix_len = prefix_len;
     mtrie->root = atomic_mtrie_create_new_node(mtrie);
     mtrie->root->prefix_len = 0;
-    mtrie->stack = get_new_stack();
 }
 
 void 
@@ -219,8 +229,6 @@ atomic_mtrie_deinit(atomic_mtrie_t *mtrie) {
     assert (mtrie->root->child[ONE].load(std::memory_order_acquire) == nullptr);
     assert (mtrie->root->child[DONT_CARE].load(std::memory_order_acquire) == nullptr);
 
-    free_stack (mtrie->stack);
-    mtrie->stack = NULL;
 }
 
 
@@ -497,29 +505,110 @@ atomic_mtrie_prefix_delete_delete_discarded_node (atomic_mtrie_node_t *node) {
     }
 }
 
-static inline void 
-stack_push_node (Stack_t *stack, atomic_mtrie_node_t *node, bitmap_t *prefix) {
-                                    
-    if (!node) return;
-    bitmap_fast_copy(prefix, &node->stacked_prefix, prefix->next);
-    push(stack , (void *)node);
+static void
+atomic_mtrie_lookup_stack_init(atomic_mtrie_lookup_stack_t *stack, uint16_t prefix_len)
+{
+    int i;
+
+    if (!stack) {
+        return;
+    }
+
+    std::memset(stack, 0, sizeof(*stack));
+    stack->top = -1;
+    stack->prefix_len = prefix_len;
+
+    for (i = 0; i < ATOMIC_MTRIE_LOOKUP_STACK_DEPTH; i++) {
+        bitmap_init(&stack->entry[i].stacked_prefix, prefix_len);
+        stack->entry[i].node = NULL;
+    }
+}
+
+static void
+atomic_mtrie_lookup_stack_destroy(atomic_mtrie_lookup_stack_t *stack)
+{
+    int i;
+
+    if (!stack) {
+        return;
+    }
+
+    for (i = 0; i < ATOMIC_MTRIE_LOOKUP_STACK_DEPTH; i++) {
+        bitmap_free_internal(&stack->entry[i].stacked_prefix);
+        stack->entry[i].node = NULL;
+    }
+
+    std::memset(stack, 0, sizeof(*stack));
+    stack->top = -1;
+}
+
+static void
+atomic_mtrie_lookup_stack_reset(atomic_mtrie_lookup_stack_t *stack)
+{
+    if (!stack) {
+        return;
+    }
+
+    stack->top = -1;
+}
+
+static void
+atomic_mtrie_lookup_stack_push(atomic_mtrie_lookup_stack_t *stack,
+			       atomic_mtrie_node_t *node,
+			       bitmap_t *prefix)
+{
+    atomic_mtrie_lookup_stack_entry_t *slot;
+
+    if (!stack || !node) {
+        return;
+    }
+
+    assert(stack->top < (ATOMIC_MTRIE_LOOKUP_STACK_DEPTH - 1));
+
+    stack->top++;
+    slot = &stack->entry[stack->top];
+    slot->node = node;
+    bitmap_fast_copy(prefix, &slot->stacked_prefix, prefix->next);
+}
+
+static atomic_mtrie_node_t *
+atomic_mtrie_lookup_stack_pop(atomic_mtrie_lookup_stack_t *stack, bitmap_t *prefix)
+{
+    atomic_mtrie_lookup_stack_entry_t *slot;
+    atomic_mtrie_node_t *node;
+
+    if (!stack || stack->top < 0) {
+        return NULL;
+    }
+
+    slot = &stack->entry[stack->top];
+    node = slot->node;
+    if (node && prefix) {
+        bitmap_fast_copy(&slot->stacked_prefix, prefix, slot->stacked_prefix.next);
+    }
+    slot->node = NULL;
+    stack->top--;
+    return node;
 }
 
 /* Look up APIs: child[] loads use acquire to pair with release stores on updates. */
-atomic_mtrie_node_t *
-atomic_mtrie_longest_prefix_match_search(atomic_mtrie_t *mtrie, bitmap_t *prefix) {
-
-    uint32_t n_back_tracks = 0, 
-             n_comparisons = 0;
-             
+static atomic_mtrie_node_t *
+atomic_mtrie_longest_prefix_match_search_impl(atomic_mtrie_t *mtrie,
+					      bitmap_t *prefix,
+					      atomic_mtrie_lookup_stack_t *lookup_stack)
+{
     atomic_mtrie_node_t *node, *next_node;
-    
-    reset_stack(mtrie->stack);
+
+    assert(lookup_stack);
+    atomic_mtrie_lookup_stack_reset(lookup_stack);
 
     node = mtrie->root->child[bitmap_at(prefix, 0) ? ONE : ZERO].load(std::memory_order_acquire);
 
     if (node) {
-        stack_push_node(mtrie->stack, mtrie->root->child[DONT_CARE].load(std::memory_order_acquire), prefix);
+        atomic_mtrie_lookup_stack_push(
+            lookup_stack,
+            mtrie->root->child[DONT_CARE].load(std::memory_order_acquire),
+            prefix);
     }
     else {
         node = mtrie->root->child[DONT_CARE].load(std::memory_order_acquire);
@@ -527,20 +616,18 @@ atomic_mtrie_longest_prefix_match_search(atomic_mtrie_t *mtrie, bitmap_t *prefix
 
     if (!node) return NULL;
 
-    while(true) {
+    while (true) {
 
-        n_comparisons++;
-        if (!bitmap_prefix_match(prefix, &node->prefix, 
+        if (!bitmap_prefix_match(prefix, &node->prefix,
                                  &node->wildcard, node->prefix_len)) {
 
-            node = (atomic_mtrie_node_t *)pop(mtrie->stack);
+            node = atomic_mtrie_lookup_stack_pop(lookup_stack, prefix);
 
             if (node) {
-
-                n_back_tracks++;
-                bitmap_fast_copy(&node->stacked_prefix, prefix, node->stacked_prefix.next);
-                bitmap_reset(&node->stacked_prefix);
-                stack_push_node(mtrie->stack, mtrie->root->child[DONT_CARE].load(std::memory_order_acquire), prefix);
+                atomic_mtrie_lookup_stack_push(
+                    lookup_stack,
+                    mtrie->root->child[DONT_CARE].load(std::memory_order_acquire),
+                    prefix);
                 continue;
             }
             return NULL;
@@ -550,7 +637,7 @@ atomic_mtrie_longest_prefix_match_search(atomic_mtrie_t *mtrie, bitmap_t *prefix
             assert(node->data);
             return node;
         }
-        
+
         /* Shifts with data type width is not defined */
         bitmap_lshift(prefix, node->prefix_len);
         prefix->next -= node->prefix_len;
@@ -558,7 +645,10 @@ atomic_mtrie_longest_prefix_match_search(atomic_mtrie_t *mtrie, bitmap_t *prefix
         next_node = node->child[bitmap_at(prefix, 0) ? ONE : ZERO].load(std::memory_order_acquire);
 
         if (next_node) {
-            stack_push_node(mtrie->stack, node->child[DONT_CARE].load(std::memory_order_acquire), prefix);
+            atomic_mtrie_lookup_stack_push(
+                lookup_stack,
+                node->child[DONT_CARE].load(std::memory_order_acquire),
+                prefix);
         }
         else {
             next_node = node->child[DONT_CARE].load(std::memory_order_acquire);
@@ -567,6 +657,18 @@ atomic_mtrie_longest_prefix_match_search(atomic_mtrie_t *mtrie, bitmap_t *prefix
         if (!next_node) return NULL;
         node = next_node;
     }
+}
+
+atomic_mtrie_node_t *
+atomic_mtrie_longest_prefix_match_search(atomic_mtrie_t *mtrie, bitmap_t *prefix)
+{
+    atomic_mtrie_lookup_stack_t lookup_stack;
+    atomic_mtrie_node_t *node;
+
+    atomic_mtrie_lookup_stack_init(&lookup_stack, mtrie->prefix_len);
+    node = atomic_mtrie_longest_prefix_match_search_impl(mtrie, prefix, &lookup_stack);
+    atomic_mtrie_lookup_stack_destroy(&lookup_stack);
+    return node;
 }
 
 atomic_mtrie_node_t *

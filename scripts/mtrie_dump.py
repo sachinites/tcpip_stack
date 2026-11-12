@@ -207,10 +207,6 @@ class MtrieSanityCheckCmd(gdb.Command):
         if max_plen <= 0 or (max_plen % 32) != 0:
             _fail("mtrie->prefix_len must be positive and multiple of 32 (bitmap_init), got %d" % max_plen)
 
-        st = mtrie["stack"]
-        if _as_u64(st) == 0:
-            _fail("mtrie->stack is NULL (init_mtrie always allocates a stack)", abort_inferior=abort_inf)
-
         visited = set()
         seen_ids = {}
         dfs_count = 0
@@ -300,7 +296,7 @@ class MtrieSanityCheckCmd(gdb.Command):
                         abort_inferior=abort_inf,
                     )
 
-            for bm_name in ("prefix", "wildcard", "stacked_prefix"):
+            for bm_name in ("prefix", "wildcard"):
                 bmp = node[bm_name]
                 tsize = int(bmp["tsize"])
                 if tsize != max_plen:

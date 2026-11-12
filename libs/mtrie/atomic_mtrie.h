@@ -11,15 +11,12 @@
 #include "mtrie_enums.h"
 #include "../BitOp/bitmap.h"
 
-typedef struct stack Stack_t;
-
 #pragma pack (push,8)
 
 typedef struct atomic_mtrie_node_ {
 
 	bitmap_t prefix;
 	bitmap_t wildcard;
-    bitmap_t stacked_prefix;    
 	struct atomic_mtrie_node_ *parent;
     std::atomic<struct atomic_mtrie_node_*> child[BIT_TYPE_MAX];
     void *data;
@@ -31,7 +28,6 @@ typedef struct atomic_mtrie_node_ {
 typedef struct atomic_mtrie_ {
 
     atomic_mtrie_node_t *root;
-	Stack_t *stack;
     uint16_t prefix_len;
 	
 } atomic_mtrie_t;
