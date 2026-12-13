@@ -31,6 +31,7 @@
 #include <assert.h>
 #include "dp_uapi.h"
 #include "../libs/pkt-block/pkt_mbuf.h"
+#include "../libs/Numa/Numa.h"
 
 typedef struct hashtable hashtable_t;
 typedef struct nf_hook_db_ nf_hook_db_t;
@@ -51,14 +52,11 @@ extern void dp_pkt_xmit_intf_job_cbk(event_dispatcher_t *ev_dis,
                               void *pkt, uint32_t pkt_size);
 extern dp_intf_t *bd_flood_intf_create () ;
 
-extern uint8_t 
-system_get_max_numa_node_count ();
-
 #define MBUF_CACHE_SIZE 256
 
 /* RX descriptor mbuf demand + headroom for the datapath on this NUMA node. */
 static uint32_t
-dp_mbuf_pool_num_elts_for_numa(int numa_node)
+dp_mbuf_pool_max_size_for_numa(int numa_node)
 {
     uint16_t n_ports = rte_eth_dev_count_avail();
     uint32_t rx_ring_mbufs = 0;
@@ -96,7 +94,7 @@ dp_init_pkt_mbuf_memory_pools(dp_ctx_t *dp_ctx)
 
     for (int i = 0; i < max_numa_nodes; i++) {
 
-        uint32_t n_mbufs = dp_mbuf_pool_num_elts_for_numa(i);
+        uint32_t n_mbufs = dp_mbuf_pool_max_size_for_numa(i);
 
         memset (mpool_name, 0, sizeof (mpool_name));
         snprintf (mpool_name, 
