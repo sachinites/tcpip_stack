@@ -134,10 +134,12 @@ pkt_mbuf_dereference(struct rte_mbuf *mbuf)
 {
     assert(mbuf != NULL);
 
-    uint16_t old = rte_mbuf_refcnt_read(mbuf);
-    assert(old != 0);
+    assert(rte_mbuf_refcnt_read(mbuf) != 0);
 
-    if (old == 1) {
+    /* Atomic decrement: exactly one caller observes 0 and owns the cleanup. */
+    uint16_t new_cnt = rte_mbuf_refcnt_update(mbuf, -1);
+
+    if (new_cnt == 0) {
         pkt_mbuf_pvt_data_t *priv = pkt_mbuf_priv(mbuf);
         if (priv) {
             if (priv->encap_data) {
@@ -147,12 +149,13 @@ pkt_mbuf_dereference(struct rte_mbuf *mbuf)
             priv->ingress_ifindex = 0;
             priv->pkt_id = 0;
         }
+        /* rte_pktmbuf_free() expects refcnt >= 1; restore so it frees. */
+        rte_mbuf_refcnt_set(mbuf, 1);
         rte_pktmbuf_free(mbuf);
         return 0;
     }
 
-    rte_pktmbuf_free(mbuf);
-    return (uint8_t)(old - 1);
+    return (uint8_t)new_cnt;
 }
 
 /* ------------------------------------------------------------------------- */

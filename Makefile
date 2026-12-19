@@ -19,7 +19,7 @@ export CFLAGS=-g -Wcast-align -fpermissive ${DPDK_CFLAGS} -Wall -Wextra -Wmissin
 BUILD_TIMER := .build_timer
 
 # GoBGP gRPC: set to 1 to link libgrpc_wrapper.a, 0 to use weak stubs (default).
-GOBGP_GRPC ?= 0
+GOBGP_GRPC ?= 1
 GOBGP_GRPC_CPPFLAGS = -std=c++17 -ILayer5/gobgp -ILayer5/gobgp/gobgp-grpc/generated $(shell pkg-config --cflags grpc++ protobuf 2>/dev/null)
 GOBGP_GRPC_LIBS =
 ifeq ($(GOBGP_GRPC),1)
@@ -32,6 +32,13 @@ endif
 TARGET: build-timer-init tcpstack.exe pkt_gen.exe build-timer-report
 
 .PHONY: build-timer-init build-timer-report
+
+# Sub-directory libraries are built by their own Makefiles, which track their
+# sources. FORCE makes the sub-make run on every build so source changes are
+# picked up; the .a's timestamp only changes (and tcpstack.exe only relinks)
+# when the sub-make actually rebuilt something.
+.PHONY: FORCE
+FORCE:
 
 build-timer-init:
 	@date +%s > $(BUILD_TIMER)
@@ -205,7 +212,7 @@ pkt_gen.exe:pkt_gen.o utils.o
 pkt_gen.o:pkt_gen.c
 	${CC} ${CFLAGS} -c pkt_gen.c -o pkt_gen.o
 
-tcpstack.exe:main.o ${OBJS} ${ISIS_LIB} ${SRV6_LIB} ${LFA_LIB} ${BGP_RIB_LIB} CLIBuilder/clibuilder.a FireWall/libasa.a RTM/librtm.a datapath/libdp.a libs/libstd.a LabelMgr/liblabelmgr.a $(if $(filter 1,$(GOBGP_GRPC)),Layer5/gobgp/gobgp-grpc/libgrpc_wrapper.a)
+tcpstack.exe:main.o ${OBJS} ${ISIS_LIB} ${SRV6_LIB} ${LFA_LIB} ${BGP_RIB_LIB} CLIBuilder/libclibuilder.a FireWall/libasa.a RTM/librtm.a datapath/libdp.a libs/libstd.a LabelMgr/liblabelmgr.a $(if $(filter 1,$(GOBGP_GRPC)),Layer5/gobgp/gobgp-grpc/libgrpc_wrapper.a)
 	${CC} ${CFLAGS} main.o ${OBJS} ${LIBS} ${DPDK} -o tcpstack.exe
 	@echo "tcpstack.exe Build Finished"
 
@@ -282,7 +289,7 @@ Layer5/gobgp/sf_gobgp_grpc_client_fake.o:Layer5/gobgp/sf_gobgp_grpc_client_fake.
 Layer5/gobgp/sf_gobgp_grpc_client.o:Layer5/gobgp/sf_gobgp_grpc_client.cpp Layer5/gobgp/gobgp-grpc/libgrpc_wrapper.a
 	${CC} ${CFLAGS} ${GOBGP_GRPC_CPPFLAGS} -c -I Layer5/gobgp Layer5/gobgp/sf_gobgp_grpc_client.cpp -o Layer5/gobgp/sf_gobgp_grpc_client.o
 
-Layer5/gobgp/gobgp-grpc/libgrpc_wrapper.a:
+Layer5/gobgp/gobgp-grpc/libgrpc_wrapper.a: FORCE
 	(cd Layer5/gobgp/gobgp-grpc; make)
 
 nwcli.o:nwcli.c
@@ -335,26 +342,26 @@ Linux/LinuxInterface.o:Linux/LinuxInterface.cpp
 Layer3/SegmentRouting/SR-MPLS/srgb.o:Layer3/SegmentRouting/SR-MPLS/srgb.cpp
 	${CC} ${CFLAGS} -c Layer3/SegmentRouting/SR-MPLS/srgb.cpp -o Layer3/SegmentRouting/SR-MPLS/srgb.o
 
-CLIBuilder/clibuilder.a:
+CLIBuilder/libclibuilder.a: FORCE
 	(cd CLIBuilder; make)
 
-FireWall/libasa.a:
+FireWall/libasa.a: FORCE
 	(cd FireWall; make)
-${ISIS_LIB}:
+${ISIS_LIB}: FORCE
 	(cd Layer3/isis; make)
-${SRV6_LIB}:
+${SRV6_LIB}: FORCE
 	(cd Layer3/SegmentRouting/SRv6; make)
-${LFA_LIB}:
+${LFA_LIB}: FORCE
 	(cd Layer3/LFA; make)
-RTM/librtm.a:
+RTM/librtm.a: FORCE
 	(cd RTM; make)
-datapath/libdp.a:
+datapath/libdp.a: FORCE
 	(cd datapath; make)
-libs/libstd.a:
+libs/libstd.a: FORCE
 	(cd libs; make)
-LabelMgr/liblabelmgr.a:
+LabelMgr/liblabelmgr.a: FORCE
 	(cd LabelMgr; make)
-${BGP_RIB_LIB}:
+${BGP_RIB_LIB}: FORCE
 	(cd Layer5/bgp_rib; make)
 clean:
 	rm -f *.o *.d

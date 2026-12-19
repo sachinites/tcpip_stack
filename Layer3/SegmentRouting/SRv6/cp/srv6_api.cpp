@@ -78,7 +78,7 @@ srv6_de_init (vrf_t *vrf) {
     srv6_rtm_route_install(vrf,
                            &loc->sid,
                            loc->prefix_len,
-                           FIB_NH_FWD_F_LOCAL,
+                           FIB_NH_FWD_F_REJECT,  /* must match install flags */
                            0, 0,
                            NULL, 0,
                            SRV6_END_FN_NONE,
@@ -127,7 +127,7 @@ srv6_delete_all_pfx_sids (vrf_t *vrf)  {
         srv6_rtm_route_install(vrf,
                             &pfxsid->sid,
                             pfxsid->prefix_len,
-                            FIB_NH_FWD_F_LOCAL,
+                            FIB_NH_FWD_F_SRv6_FORWARD,  /* must match install flags */
                             0, 0, NULL, 0,
                             pfxsid->endP,
                             RTM_PROTO_STATIC, false);
