@@ -28,6 +28,7 @@
 
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
+#include <rte_malloc.h>
 
 #include "dp_intf.h"
 #include "dp_intf_log.h"
@@ -154,12 +155,20 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
     assert (pkt_mbuf_get_starting_hdr (mbuf) == ETHERNET_HEADER);
 
     #ifdef USE_DPDK
+
+    rte_spinlock_lock(dp_intf->tx_q_spinlock[dp_intf->dpdk_tx_queue_lb]);
+
     rc = rte_eth_tx_burst(dp_intf_get_dpdk_port_id(dp_intf),
-                     (dp_intf->dpdk_tx_queue_lb) % dp_intf->dpdk_max_tx_queues,
+                     dp_intf->dpdk_tx_queue_lb,
                      &mbuf, 1);
-    #endif
+
     dp_intf->dpdk_tx_queue_lb++;
     dp_intf->dpdk_tx_queue_lb = (dp_intf->dpdk_tx_queue_lb % dp_intf->dpdk_max_tx_queues);
+    
+    rte_spinlock_unlock(dp_intf->tx_q_spinlock[dp_intf->dpdk_tx_queue_lb]);
+    
+    #endif
+    
     dp_intf->pkt_sent++;
     
     return rc;
@@ -2073,6 +2082,37 @@ DPDK_PollInterfaces_load_balancing (dp_ctx_t *dp_ctx) {
     
 }
 
+/* Initialize spinlocks per Tx Queue */
+static void 
+dp_init_tx_q_spinlocks (dp_intf_t *dp_intf,
+                        int port_numa_node, 
+                        uint16_t max_tx_queues) {
+
+    uint16_t i;
+    assert (dp_intf->tx_q_spinlock == NULL);
+
+    /* Allocate an Array */
+    dp_intf->tx_q_spinlock = (rte_spinlock_t **)rte_calloc_socket(
+                    NULL,  
+                    max_tx_queues, 
+                    sizeof (rte_spinlock_t *),
+                    RTE_CACHE_LINE_SIZE, port_numa_node);
+
+    assert (dp_intf->tx_q_spinlock);
+
+    /* Now allocate actual spinlocks*/
+    for (i = 0; i <  max_tx_queues; i++) {
+
+        dp_intf->tx_q_spinlock[i] = (rte_spinlock_t *)rte_malloc_socket(
+                    NULL,
+                    sizeof (rte_spinlock_t ),
+                    RTE_CACHE_LINE_SIZE, port_numa_node);
+        
+        assert (dp_intf->tx_q_spinlock[i]);
+        rte_spinlock_init(dp_intf->tx_q_spinlock[i]);
+    }
+}
+
 /*
  * dpdk_port_configure - Initialize and start a single DPDK-managed Ethernet port.
  *
@@ -2165,6 +2205,10 @@ dpdk_port_configure(dp_intf_t *dp_intf,
                                     NULL);
         assert(!rc);
     }
+
+    dp_init_tx_q_spinlocks (dp_intf,
+                            port_numa_node, 
+                            dev_info.max_tx_queues);
 
     /* Step 8: Start the device. Programs the hardware with all queue and
        config info from above. After this the NIC is live — it can receive

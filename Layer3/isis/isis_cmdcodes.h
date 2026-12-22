@@ -128,6 +128,8 @@
 /* config node <node-name> [no] protocol isis source-packet-routing srv6 locator <locator-name> 
         end-sid <ipv6-address> flavor [ psp | usp | usd ]*/
 #define CMDCODE_CONF_NODE_ISIS_PROTO_SRV6_LOCATOR_END_SID 55
+/* Same command, invoked at the flavor leaf (after END_SID cbk in batch mode) */
+#define CMDCODE_CONF_NODE_ISIS_PROTO_SRV6_LOCATOR_END_SID_FLAVOR 64
 
 /* FRR */
 /* config node <node-name> [no] protocol isis fast-reroute */

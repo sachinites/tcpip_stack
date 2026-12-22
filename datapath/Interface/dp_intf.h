@@ -128,6 +128,7 @@ typedef struct dp_intf_ {
     uint32_t dpdk_tx_queue_lb;
     
     trap_rule_t* trap_rule_table[PROTO_IDX_MAX];
+    rte_spinlock_t **tx_q_spinlock;
 
     /* Wire connection Simulation */
     dp_ctx_t *dp_ctx;

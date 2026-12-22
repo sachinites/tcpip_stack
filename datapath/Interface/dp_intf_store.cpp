@@ -22,6 +22,8 @@
 #include "../Layer2/bridge-domain/arp_sup_cache.h"
 #include "../../libs/libtimer/WheelTimer.h"
 
+#include <rte_ethdev.h>
+
 typedef struct arp_table_ arp_table_t;
 
 extern void
@@ -205,6 +207,7 @@ dp_create_interface (uint32_t port_id, uint32_t iftype,
     intf->dpdk_max_rx_queues = 0;
     intf->dpdk_max_tx_queues = 0;
     //intf->trap_rule_table[] = {0};
+    intf->tx_q_spinlock = NULL; // initialized in dpdk_port_configure( )
     intf->dp_ctx = NULL;
     intf->nbr_intf = NULL;
     return intf;

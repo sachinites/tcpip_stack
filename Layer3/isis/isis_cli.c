@@ -635,6 +635,36 @@ isis_srv6_config_handler (int64_t cmdcode,
 
     Srv6_endpcode_t endpCode = srv6_get_composite_END_endpcode (flavor_val);
 
+    /* In batch mode, the CLI library invokes this handler at end-sid leaf first
+       (no flavor => SID gets allocated with default END), and then again at flavor
+       leaf. At flavor leaf, replace the SID ISIS just allocated with the flavored one
+       instead of re-allocating it (which fails with SID-in-use). */
+    if (cmdcode == CMDCODE_CONF_NODE_ISIS_PROTO_SRV6_LOCATOR_END_SID_FLAVOR) {
+
+        cmdcode = CMDCODE_CONF_NODE_ISIS_PROTO_SRV6_LOCATOR_END_SID;
+
+        if (enable_or_disable == CONFIG_ENABLE) {
+
+            isis_srv6_config_t *srv6_cfg = isis_srv6_get_config(node_info);
+
+            if (srv6_cfg && pfx_sid_str) {
+
+                isis_srv6_pfx_sid_t pfx_sid_template;
+                memset (&pfx_sid_template, 0, sizeof (pfx_sid_template));
+                inet_pton6(pfx_sid_str, &prefix_sid);
+                memcpy (pfx_sid_template.prefix.addr, prefix_sid.addr, 16);
+
+                /* Only replace if ISIS owns this SID */
+                if (avltree_lookup(&pfx_sid_template.avl_glue, &srv6_cfg->pfxsid_tree)) {
+
+                    isis_delete_prefix_sid_from_locator (node_info, loc_name, &prefix_sid);
+                    srv6_release_sid ((NODE_SRv6_SID_POOL(node)), &prefix_sid,
+                                      srv6_sid_client_isis, err_msg);
+                }
+            }
+        }
+    }
+
     switch (cmdcode) {
 
         case CMDCODE_CONF_NODE_ISIS_PROTO_SRV6:
@@ -1310,7 +1340,7 @@ isis_config_cli_tree(param_t *param) {
                                 {
                                     /* flavor */
                                     isis_srv6_flavor_cli_subtree_hookup(&ipv6_sid, 
-                                    CMDCODE_CONF_NODE_ISIS_PROTO_SRV6_LOCATOR_END_SID, 
+                                    CMDCODE_CONF_NODE_ISIS_PROTO_SRV6_LOCATOR_END_SID_FLAVOR, 
                                     isis_srv6_config_handler);
                                 }
                             }
