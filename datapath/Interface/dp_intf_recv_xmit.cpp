@@ -144,7 +144,7 @@ linux_send_xmit_out (dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
                                (struct sockaddr*)&sll, sizeof(sll));
     
     assert (bytes_sent > 0);
-    dp_intf->pkt_sent++;
+    DP_INTF_STAT_INC(dp_intf, pkt_sent);
     return (int)bytes_sent;
 }
 
@@ -156,21 +156,25 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
 
     #ifdef USE_DPDK
 
-    rte_spinlock_lock(dp_intf->tx_q_spinlock[dp_intf->dpdk_tx_queue_lb]);
+    /* Atomically claim a ticket from a free-running counter, then derive
+       the queue locally. Every thread gets its own private qid, which is
+       used for lock, tx and unlock alike. The counter is never wrapped
+       explicitly; uint32 overflow is well-defined and harmless here. */
+    uint16_t qid = (uint16_t)(__atomic_fetch_add(&dp_intf->tx_queue_selector,
+                                1, __ATOMIC_RELAXED) % dp_intf->dpdk_max_tx_queues);
+
+    rte_spinlock_lock(dp_intf->tx_q_spinlock[qid]);
 
     rc = rte_eth_tx_burst(dp_intf_get_dpdk_port_id(dp_intf),
-                     dp_intf->dpdk_tx_queue_lb,
-                     &mbuf, 1);
+                     qid, &mbuf, 1);
 
-    dp_intf->dpdk_tx_queue_lb++;
-    dp_intf->dpdk_tx_queue_lb = (dp_intf->dpdk_tx_queue_lb % dp_intf->dpdk_max_tx_queues);
-    
-    rte_spinlock_unlock(dp_intf->tx_q_spinlock[dp_intf->dpdk_tx_queue_lb]);
+    rte_spinlock_unlock(dp_intf->tx_q_spinlock[qid]);
     
     #endif
-    
-    dp_intf->pkt_sent++;
-    
+
+    /* Multiple DP threads may xmit on the same interface concurrently */
+    DP_INTF_STAT_INC(dp_intf, pkt_sent);
+
     return rc;
 }
 
@@ -189,14 +193,14 @@ send_xmit_out (dp_intf_t *intf, struct rte_mbuf *mbuf)
     {
         cprintf("Error : DCTX : %s, Interface %s is not up\n", 
             local_dp_ctx->ctx_name, intf->if_name);
-        intf->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
         return -1;
     }
 
     if (pkt_mbuf_get_data_size(mbuf) > MAX_PACKET_BUFFER_SIZE)
     {
         cprintf("Error : DCTX : %s, Pkt Size exceeded\n", local_dp_ctx->ctx_name);
-        intf->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
         return -1;
     }    
 
@@ -237,7 +241,7 @@ send_xmit_out (dp_intf_t *intf, struct rte_mbuf *mbuf)
         free (ev_dis_pkt_data);
     }
 
-    intf->pkt_sent++;
+    DP_INTF_STAT_INC(intf, pkt_sent);
     return pkt_size;
 }
 
@@ -425,7 +429,7 @@ VlanInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
         "Pkt:%s Intf:%s\n", pkt_mbuf_str(mbuf), intf->if_name);
 
     l2_switch_forward_frame(dp_ctx, dp_ctx->mac_table, NULL, intf, mbuf);
-    intf->pkt_sent++;
+    DP_INTF_STAT_INC(intf, pkt_sent);
     return 0;
 }
 
@@ -456,7 +460,7 @@ GRETunnelInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_m
     
     dp_send_ip_data (dp_ctx, intf->vrf, mbuf);
 
-    intf->pkt_sent++;
+    DP_INTF_STAT_INC(intf, pkt_sent);
     pkt_mbuf_get_pkt (mbuf, &pkt_size);
 
     if (no_modify) {
@@ -476,7 +480,7 @@ VirtualPort_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *mb
         "Pkt:%s Intf:%s\n", pkt_mbuf_str(mbuf), intf->if_name); 
 
     if (!intf->olay_tunnel_intf || !intf->is_up) {
-        intf->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
         return 0;
     }
     
@@ -494,7 +498,7 @@ VirtualPort_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *mb
     if (!dp_is_vlan_member (intf->vlan_bitmap, (
         GET_802_1Q_VLAN_ID(vlan_8021q_hdr)))) return 0;
 
-    intf->pkt_sent++;
+    DP_INTF_STAT_INC(intf, pkt_sent);
 
     dp_send_pkt_out(dp_ctx, intf->olay_tunnel_intf, mbuf, (uint32_t)0);
     return 0;
@@ -570,7 +574,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
             "Pkt:%s Intf:%s, recv_intf:%s: Dropped vlan tagged pkt\n", 
             pkt_mbuf_str(mbuf), intf->if_name, 
             recv_intf ? recv_intf->if_name : "None");
-        intf->recvd_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
         return 0;
     }
 
@@ -655,7 +659,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                     bd_intf->if_name,
                     ip_ntop(bd_intf->ip_addr, (c_string)ip_addr_str));
 
-                intf->recvd_pkt_dropped++;
+                DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                 return 0;
             }
 
@@ -671,7 +675,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                     bd_intf->if_name,
                     ip_ntop(bd_intf->ip_addr, (c_string)ip_addr_str));
 
-                intf->recvd_pkt_dropped++;
+                DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                 return 0;
             }
 
@@ -695,7 +699,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                             bd_intf->if_name,
                             ip_ntop(bd_intf->ip_addr, (c_string)ip_addr_str));
 
-                intf->recvd_pkt_dropped++;
+                DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                 return 0;
             }
 
@@ -736,7 +740,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                             "BDRmac BD %s : Some Remote PE is Impersonating me, ARP-REPLY pkt dropped for duplicate IP Address %s\n",
                             bd_intf->if_name,
                             ip_ntop(bd_intf->ip_addr, (c_string)ip_addr_str));
-                intf->recvd_pkt_dropped++;
+                DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                 return 0;
             }
 
@@ -756,7 +760,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                         "BDRmac BD %s : Recvd ARP Reply for Self, Pkt Dropped\n",
                         bd_intf->if_name);
                      
-                    intf->recvd_pkt_dropped++;
+                    DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                     return 0;
                 }
 
@@ -771,7 +775,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                     bd_intf->if_name,
                     ip_ntop(bd_intf->ip_addr, (c_string)ip_addr_str));
 
-                intf->recvd_pkt_dropped++;
+                DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                 return 0;
             }
 
@@ -793,7 +797,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                     "BDRmac BD %s : Someone on local ACs is Impersonating me, ARP-REPLY pkt dropped for duplicate IP Address %s\n",
                     bd_intf->if_name,
                     ip_ntop(bd_intf->ip_addr, (c_string)ip_addr_str));
-                intf->recvd_pkt_dropped++;
+                DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                 return 0;
             }
 
@@ -825,7 +829,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                 /* ARP Learning */
                 arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table,
                                               arp_hdr_in, recv_intf);
-                intf->recvd_pkt_dropped++;
+                DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
                 return 0;
             }
 
@@ -835,7 +839,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
         pkt_tracer(mbuf, dp_ctx->dptr, DARP | DERR,
             "BDRmac BD %s : unsupported ARP op=%u, drop\n",
             bd_intf->if_name, (unsigned)arp_op);
-        intf->recvd_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
         return 0;
     }
 
@@ -877,7 +881,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
         pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DERR,
             "BDRmac BD %s : case 3.1 — overlay dropped pkt %s (dst mac != rmac)\n",
             bd_intf->if_name, pkt_mbuf_str(mbuf));
-        intf->recvd_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
         return 0;
     }
 
@@ -918,7 +922,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
     pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DERR,
         "BDRmac BD %s : Unrecognized pkt recvd, dropped\n",
         bd_intf->if_name, pkt_mbuf_str(mbuf));
-    intf->recvd_pkt_dropped++;
+    DP_INTF_STAT_INC(intf, recvd_pkt_dropped);
     return 0;
 }
 
@@ -942,7 +946,7 @@ RmacInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
 
     assert(pkt_mbuf_verify_pkt(mbuf, ETHERNET_HEADER));
 
-    intf->pkt_recv++;
+    DP_INTF_STAT_INC(intf, pkt_recv);
     pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD,
         "Pkt:%s Intf:%s\n", pkt_mbuf_str(mbuf), intf->if_name);  
 
@@ -1094,7 +1098,7 @@ NVEInterface_SendPacketOut (dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
     if (!intf->is_up) {
         pkt_tracer(mbuf, dp_ctx->dptr, DTUNNEL | DFLOW | DERR, 
             "VxLAN Encapsulation : Error : NVE Interface %s is down\n", intf->if_name);
-        intf->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
         return -1;
     }
 
@@ -1103,7 +1107,7 @@ NVEInterface_SendPacketOut (dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
     if (!pvt_data->encap_data) {
         pkt_tracer(mbuf, dp_ctx->dptr, DTUNNEL | DFLOW | DERR, 
             "VxLAN Encapsulation : Error : Pkt Block has no encap data\n");
-        intf->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
         return -1;
     }
 
@@ -1133,7 +1137,7 @@ NVEInterface_SendPacketOut (dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
         ip_hdr->protocol );
 
     dp_send_ip_data (dp_ctx, intf->vrf, mbuf);
-    intf->pkt_sent++;
+    DP_INTF_STAT_INC(intf, pkt_sent);
     return 0;    
 }
 
@@ -1169,7 +1173,7 @@ VlanFloodInterface_SendPacketOut(
     if (!vlan_intf) return -1;
 
     dp_VlanPacketFlood (vlan_intf, mbuf, exempt_intf);
-    vfif_intf->pkt_sent++;
+    DP_INTF_STAT_INC(vfif_intf, pkt_sent);
     
     return 0;
 }
@@ -1239,7 +1243,7 @@ SRv6_Xconnect_VRF_SendPacketOut(
 
     /* Step 5: Forward the inner IPv4 packet using the steered VRF FIB */
     layer3_ip_route_pkt(dp_ctx, steered_vrf, NULL, mbuf);
-    intf->pkt_sent++;
+    DP_INTF_STAT_INC(intf, pkt_sent);
     
     return 0;
 }
@@ -1277,7 +1281,7 @@ MPLS_XConnect_VRF_SendPacketOut(
 
     if (!vrf) return 0;
 
-    intf->pkt_recv++;
+    DP_INTF_STAT_INC(intf, pkt_recv);
     pkt_tracer(mbuf, dp_ctx->dptr, DMPLS_DET | DL3FWD_DET, 
         "Pkt:%s Context Switched from Def-vrf to VPN VRF %s\n",
         pkt_mbuf_ip(mbuf, ip_addr_str),
@@ -1322,8 +1326,8 @@ MPLS_XConnect_BD_SendPacketOut(
         "MPLS→BD steer: intf %s → BD %s (ctx=%u) size=%u\n",
         intf->if_name, bd_intf->if_name, ctx, (unsigned)pkt_size);
 
-    intf->pkt_recv++;
-    bd_intf->pkt_recv++;
+    DP_INTF_STAT_INC(intf, pkt_recv);
+    DP_INTF_STAT_INC(bd_intf, pkt_recv);
     // prevent Split-Horizon, SH is the problem if BUM traffic at L2.
     pkt_mbuf_set_ingress_ifindex(mbuf, intf->port_id);
     BD_SendPacketOut(dp_ctx, bd_intf, mbuf, 0);
@@ -1357,8 +1361,8 @@ SRv6_Xconnect_BD_SendPacketOut(
         dp_ctx->pkt_dropped++;
         return 0;
     }
-    intf->pkt_recv++;
-    bd_intf->pkt_recv++;
+    DP_INTF_STAT_INC(intf, pkt_recv);
+    DP_INTF_STAT_INC(bd_intf, pkt_recv);
     // prevent Split-Horizon, SH is the problem if BUM traffic at L2.
     pkt_mbuf_set_ingress_ifindex(mbuf, intf->port_id); 
     BD_SendPacketOut(dp_ctx, bd_intf, mbuf, 0);
@@ -1456,7 +1460,7 @@ dp_pkt_entry_point(dp_ctx_t *dp_ctx,
 
     }
 
-    interface->pkt_recv++;
+    DP_INTF_STAT_INC(interface, pkt_recv);
     tcp_dump_recv_logger(dp_ctx, interface, mbuf, ETHERNET_HEADER);
 
     if (l2_frame_recv_qualify_on_interface(dp_ctx,
@@ -1538,7 +1542,7 @@ dp_pkt_entry_point(dp_ctx_t *dp_ctx,
         pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR, 
             "Pkt : %s : pkt dropped, Unknown pkt recvd on Interface %s\n", 
             pkt_mbuf_str(mbuf), interface->if_name);
-        interface->recvd_pkt_dropped++;
+        DP_INTF_STAT_INC(interface, recvd_pkt_dropped);
     }
 }
 

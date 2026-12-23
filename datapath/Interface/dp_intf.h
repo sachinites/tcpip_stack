@@ -42,10 +42,22 @@ typedef struct lflow_db_ lflow_db_t;
     uint32_t port_id;           \
     char if_name[DP_INTF_NAME]; \
     /* Stats */                 \
-    uint32_t pkt_recv;          \
-    uint32_t pkt_sent;          \
-    uint32_t xmit_pkt_dropped;  \
-    uint32_t recvd_pkt_dropped;
+    uint64_t pkt_recv;          \
+    uint64_t pkt_sent;          \
+    uint64_t xmit_pkt_dropped;  \
+    uint64_t recvd_pkt_dropped;
+
+/* Atomically increment a per-interface stats counter. Interfaces are shared
+   across DP threads, so a plain ++ would lose updates. Relaxed ordering is
+   sufficient: counters are not used to synchronize any other memory.
+   Works with any struct embedding DP_INTF_COMMON_FIELDS. */
+#define DP_INTF_STAT_INC(intf_ptr, field) \
+    __atomic_fetch_add(&((intf_ptr)->field), 1, __ATOMIC_RELAXED)
+
+/* Atomically read a per-interface stats counter (e.g. from CLI threads)
+   while DP threads may be concurrently updating it. */
+#define DP_INTF_STAT_GET(intf_ptr, field) \
+    __atomic_load_n(&((intf_ptr)->field), __ATOMIC_RELAXED)
 
 typedef struct dp_intf_ {
 
@@ -125,7 +137,7 @@ typedef struct dp_intf_ {
     int LinuxRtr_sockfd;
     uint16_t dpdk_max_rx_queues;
     uint16_t dpdk_max_tx_queues;
-    uint32_t dpdk_tx_queue_lb;
+    uint32_t tx_queue_selector;
     
     trap_rule_t* trap_rule_table[PROTO_IDX_MAX];
     rte_spinlock_t **tx_q_spinlock;

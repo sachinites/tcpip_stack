@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <string.h>
 #include <stdio.h>
+#include <inttypes.h>
 
 #include "../CLIBuilder/libcli.h"
 #include "../CLIBuilder/cmdtlv.h"
@@ -140,15 +141,15 @@ dp_print_interface_brief(dp_intf_t *intf)
     }
 
     /* Width+precision keeps columns aligned even if a field is long. */
-    cprintf("%-16.16s %-12.12s %-18.18s %-22.22s %-4.4s %-14.14s %10u %10u\n",
+    cprintf("%-16.16s %-12.12s %-18.18s %-22.22s %-4.4s %-14.14s %10" PRIu64 " %10" PRIu64 "\n",
             intf->if_name[0] ? intf->if_name : "N/A",
             intf->vrf ? intf->vrf->vrf_name : "N/A",
             ipv4_str,
             ipv6_str,
             l2l3_str,
             dp_intf_type_str(intf->if_type),
-            intf->pkt_recv,
-            intf->pkt_sent);
+            DP_INTF_STAT_GET(intf, pkt_recv),
+            DP_INTF_STAT_GET(intf, pkt_sent));
 }
 
 static void
@@ -328,10 +329,10 @@ dp_print_interface(dp_intf_t *intf)
 
     /* Stats */
     cprintf("\n  Packet Statistics:\n");
-    cprintf("    RX Packets       : %-12u  TX Packets       : %u\n",
-            intf->pkt_recv, intf->pkt_sent);
-    cprintf("    RX Dropped       : %-12u  TX Dropped       : %u\n",
-            intf->recvd_pkt_dropped, intf->xmit_pkt_dropped);
+    cprintf("    RX Packets       : %-12" PRIu64 "  TX Packets       : %" PRIu64 "\n",
+            DP_INTF_STAT_GET(intf, pkt_recv), DP_INTF_STAT_GET(intf, pkt_sent));
+    cprintf("    RX Dropped       : %-12" PRIu64 "  TX Dropped       : %" PRIu64 "\n",
+            DP_INTF_STAT_GET(intf, recvd_pkt_dropped), DP_INTF_STAT_GET(intf, xmit_pkt_dropped));
 
     cprintf("--------------------------------------------------------------------------------\n");
 }

@@ -112,7 +112,7 @@ void vxlan_decapsulate (dp_ctx_t *dp_ctx, struct rte_mbuf *mbuf, uint32_t src_vt
         pkt_tracer(mbuf, dp_ctx->dptr, DTUNNEL | DFLOW | DERR,
               "VxLAN Decapsulation : Error : VNI %u not found in vlan_vni_ht, Vxlan pkt:%s dropped\n", 
               vni, pkt_mbuf_str(mbuf));
-              nve_intf->recvd_pkt_dropped++;
+              DP_INTF_STAT_INC(nve_intf, recvd_pkt_dropped);
 
         return;
     }
@@ -131,5 +131,5 @@ void vxlan_decapsulate (dp_ctx_t *dp_ctx, struct rte_mbuf *mbuf, uint32_t src_vt
     pkt_mbuf_set_ingress_ifindex(mbuf, nve_intf->port_id);
 
     l2_switch_forward_frame (dp_ctx, dp_ctx->mac_table, NULL, nve_intf,  mbuf);
-    nve_intf->pkt_recv++;
+    DP_INTF_STAT_INC(nve_intf, pkt_recv);
 }
