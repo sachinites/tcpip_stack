@@ -294,7 +294,7 @@ layer3_ip_route_pkt(dp_ctx_t *dp_ctx,
                         pkt_tracer(mbuf, dp_ctx->dptr, DL3FWD | DTUNNEL | DERR, 
                             "Error : VRF %s: Pkt : %s : GRE tunnel for Tunnel key : [%s, %s] is not Active, Pkt Dropped\n",
                             vrf->vrf_name, dest_ip_addr, gre_t_src_addr, gre_t_dst_addr);
-                            gre_intf->recvd_pkt_dropped++;
+                            DP_INTF_STAT_INC(gre_intf, recvd_pkt_dropped);
                         return;
                     }
 
@@ -305,7 +305,7 @@ layer3_ip_route_pkt(dp_ctx_t *dp_ctx,
                             pkt_mbuf_update_new_hdr_type (mbuf, IP_PROTO_IP_IN_IP);
                             pkt_tracer(mbuf, dp_ctx->dptr, DTUNNEL_DET | DFLOW,
                                    "VRF %s: GRE Decapsulation %s\n", vrf->vrf_name, pkt_mbuf_str(mbuf));
-                            gre_intf->pkt_recv++;
+                            DP_INTF_STAT_INC(gre_intf, pkt_recv);
                             layer3_ip_route_pkt(dp_ctx, vrf, gre_intf, mbuf); // Pass an overlay tunnel interface here 
                         }
                         break;

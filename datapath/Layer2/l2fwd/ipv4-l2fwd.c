@@ -484,7 +484,7 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
 
     if (!interface->is_up) {
 
-        interface->recvd_pkt_dropped++;
+        DP_INTF_STAT_INC(interface, recvd_pkt_dropped);
         pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
             "Error : Pkt : %s dropped. Reciepient AC %s is not admin up.\n",
             pkt_mbuf_str(mbuf), interface->if_name);        
@@ -500,7 +500,7 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
 
         if (!bd_intf) {
 
-            ac->recvd_pkt_dropped++;
+            DP_INTF_STAT_INC(ac, recvd_pkt_dropped);
             pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
                 "Error : Pkt : %s dropped. Reciepient AC %s is not BD member.\n",
                 pkt_mbuf_str(mbuf), ac->if_name);            
@@ -509,7 +509,7 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
 
         if (!bd_intf->is_up) {
 
-            bd_intf->recvd_pkt_dropped++;
+            DP_INTF_STAT_INC(bd_intf, recvd_pkt_dropped);
             pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
                 "Error : Pkt : %s dropped. Reciepient BD %s is not admin up.\n",
                 pkt_mbuf_str(mbuf), bd_intf->if_name);
@@ -536,7 +536,7 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
      * vlan yet, or not anymore */
     if (l2_mode == DP_LAN_ACCESS_MODE && !access_vlan_intf) {
 
-        interface->recvd_pkt_dropped++;
+        DP_INTF_STAT_INC(interface, recvd_pkt_dropped);
         pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
             "Error : Pkt : %s dropped. Access interface %s is not bound to a vlan.\n",
             pkt_mbuf_str(mbuf), interface->if_name);
@@ -681,6 +681,6 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
         "failed RECV-Qualification test : Unknown Reason\n", 
         pkt_mbuf_str(mbuf), interface->if_name);    
 
-    interface->recvd_pkt_dropped++;
+    DP_INTF_STAT_INC(interface, recvd_pkt_dropped);
     return false;
 }

@@ -74,9 +74,9 @@ dp_mbuf_pool_max_size_for_numa(int numa_node)
         rx_ring_mbufs += (uint32_t)dev_info.max_rx_queues * DP_DPDK_RX_RING_SIZE;
     }
 
-    uint32_t total = rx_ring_mbufs + DP_MBUF_POOL_HEADROOM;
-    if (total < DP_MBUF_POOL_MIN_ELTS)
-        total = DP_MBUF_POOL_MIN_ELTS;
+    uint32_t total = rx_ring_mbufs + DP_MBUF_POOL_GRACE;
+    if (total < DP_MBUF_POOL_MIN_SIZE)
+        total = DP_MBUF_POOL_MIN_SIZE;
 
     return total;
 }

@@ -267,6 +267,9 @@ srv6_pool_compute_bitmap_wildcard (bitmap_t *bm, uint8_t prefix_len) {
     for (i = 0; i < n_blocks; i++) {
         ptr[i] = 0;
     }
+
+    /* next = no. of valid bits in the key (whole 128-bit wildcard), not the prefix length */
+    bm->next = bm->tsize;
 }
 
 
@@ -433,10 +436,11 @@ srv6_pool_delete_locator (srv6_sid_pools_t *srv6_sid_pools,
     bitmap_t bm_pfx;
     bitmap_init (&bm_pfx, 128);
     memcpy(bm_pfx.bits, loc->loc.addr, 16);
+    bm_pfx.next = 128;
 
     bitmap_t bm_wc;
     bitmap_init (&bm_wc, 128);
-    srv6_pool_compute_bitmap_wildcard (&bm_wc, loc->loc_pfx_len);   
+    srv6_pool_compute_bitmap_wildcard (&bm_wc, loc->loc_pfx_len);
 
     srv6_locator_pool_t *loc1 = NULL;
 

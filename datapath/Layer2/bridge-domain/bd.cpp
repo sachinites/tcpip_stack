@@ -53,7 +53,7 @@ AC_SendPacketOut(
         pkt_tracer(mbuf, dp_ctx->dptr, DL2SW | DERR,
             "Error : Egress AC %s recvd vlan tagged pkt %s, pkt dropped\n", 
             ac->if_name, pkt_mbuf_str(mbuf));
-        ac->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(ac, xmit_pkt_dropped);
         return -1;
     }
 
@@ -67,7 +67,7 @@ AC_SendPacketOut(
     dp_intf_t *underlying_intf = DP_INTF_PTR_LOAD(ac->underlying_intf);
     if (!underlying_intf) {
         /* The AC is being deleted */
-        ac->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(ac, xmit_pkt_dropped);
         return -1;
     }
     dp_send_pkt_out(dp_ctx, underlying_intf, mbuf, 0);
@@ -137,7 +137,7 @@ BD_FloodPacketOut(
     pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW,
         "pkt %s flooded in BD %s in %u ACs\n", pkt_mbuf_str(mbuf), bd_intf->if_name, count);
 
-    bd_intf->pkt_sent++;
+    DP_INTF_STAT_INC(bd_intf, pkt_sent);
     return 0;
 }
 
@@ -445,7 +445,7 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
             "Error : Untagged pkt %s Recvd on AC %s is dropped\n", 
             pkt_mbuf_str(mbuf), ac->if_name);
 
-        ac->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(ac, xmit_pkt_dropped);
         return ;
     }
 
@@ -458,7 +458,7 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
             "Error : Vlan id %d does not match AC's dot1q tag %d\n", 
             vlan_id, ac->encap_8021q_tag);
             
-        ac->xmit_pkt_dropped++;
+        DP_INTF_STAT_INC(ac, xmit_pkt_dropped);
         return ;
     }
 
@@ -472,7 +472,7 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
             "Error : pkt %s dropped, AC %s is not a BD member anymore\n",
             pkt_mbuf_str(mbuf), ac->if_name);
 
-        ac->recvd_pkt_dropped++;
+        DP_INTF_STAT_INC(ac, recvd_pkt_dropped);
         return ;
     }
 

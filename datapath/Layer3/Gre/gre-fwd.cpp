@@ -78,7 +78,7 @@ gre_decapsulate (dp_ctx_t *dp_ctx,
     
     gre_hdr_t *gre_hdr = (gre_hdr_t *)pkt_mbuf_get_pkt(mbuf, NULL);
 
-    gre_intf->pkt_recv++;
+    DP_INTF_STAT_INC(gre_intf, pkt_recv);
 
     if (!gre_intf->is_tunnel_up || !gre_intf->is_up) {
         pkt_tracer(mbuf, dp_ctx->dptr, DTUNNEL | DFLOW | DERR, 
