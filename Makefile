@@ -412,5 +412,5 @@ cleanall:
 	@if [ "$(GOBGP_GRPC)" = "1" ]; then cd Layer5/gobgp/gobgp-grpc && make clean; fi
 
 # Auto-generated header dependencies (-MMD -MP); only .o members of OBJS
--include $(filter %.o,$(OBJS:.o=.d))
+-include $(patsubst %.o,%.d,$(filter %.o,$(OBJS)))
 -include main.d pkt_gen.d

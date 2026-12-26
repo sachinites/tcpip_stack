@@ -69,6 +69,7 @@ evpn_config_rd (evpn_inst_t *evpn_inst, rd_t rd)
     }
 
     evpn_inst->rd = rd;
+    return true;
 }
 
 bool 
