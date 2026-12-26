@@ -40,6 +40,8 @@
 #include "../FIB/fib.h"
 #include "../FIB/fib_route.h"
 
+#include "../flows/flow_mgr.h"
+
 extern void
 dp_uapi_trace_dp_msg ( dp_ctx_t *dp_ctx, dp_msg_t *dp_msg);
 
@@ -48,6 +50,10 @@ dp_handle_ping_request (dp_ctx_t *dp_ctx, ping_ctx_t *pctx);
 
 extern inline void
 fib_set_nh_idx( uint64_t *p, uint32_t inhidx, uint32_t nhidx);
+
+extern void 
+dp_flow_mgr_recv_flow_msg (
+        dp_ctx_t *dp_ctx,   dp_msg_t *dp_msg);
 
 static inline bool 
 dp_bitmap_at(uint8_t *bit_array, uint16_t index) {
@@ -95,7 +101,8 @@ dp_bd_mac_table_clear(dp_ctx_t *dp_ctx, uint32_t bd_ifindex)
     if (!new_table)
         return;
 
-    bd_intf->mac_table = new_table;
+    __atomic_store_n(&bd_intf->mac_table, new_table, __ATOMIC_RELEASE);
+    dp_flow_mgr_revalidate_l2_flows(dp_ctx, NULL);
     mac_table_schedule_gc(dp_ctx, old_table);
 
     tracer(dp_ctx->dptr, DL2SW,
@@ -113,58 +120,18 @@ dp_bd_mac_lookup(dp_ctx_t *dp_ctx, uint32_t bd_ifindex, uint8_t *mac)
                             DEFAULT_VLAN_ID, mac);
 }
 
-/*
- * Before installing a DP-learned MAC: note any existing CP nexthops, and
- * detach a conflicting DP nexthop on a different port (MAC move).
- * Returns true if a CP-learned nexthop was present on the entry.
- */
+/* Does the entry have a CP-learned nexthop ? */
 static bool
-dp_mac_prepare_dp_learn(dp_ctx_t *dp_ctx,
-                        mac_table_entry_t *existing,
-                        const mac_fwd_object_t *new_fwd)
+dp_mac_entry_has_cp_learned(mac_table_entry_t *existing)
 {
-    bool had_cp_learned = false;
-    int i;
+    const mac_oif_list_t *list = existing ? mac_table_entry_get_oifs(existing) : NULL;
 
-    if (!existing || !new_fwd || new_fwd->fwd_type != L2_FWD_PORT)
-        return false;
-
-    for (i = 0; i < existing->oif_count; i++) {
-        mac_fwd_object_t *fwdobj = existing->oifs[i];
-
-        if (!fwdobj)
-            continue;
-
-        if (fwdobj->flags & EVPN_CONTROL_PLANE)
-            had_cp_learned = true;
+    for (uint16_t i = 0; list && i < list->count; i++) {
+        if (list->oifs[i]->flags & EVPN_CONTROL_PLANE)
+            return true;
     }
 
-    mac_table_entry_detach_conflicting_local_port(
-            dp_ctx, existing, new_fwd->u.dp_intf, true);
-
-    return had_cp_learned;
-}
-
-/* Before installing a CP-learned BD MAC: remove all DP-learned nexthops. */
-static void
-dp_bd_mac_detach_all_dp_nexthops(dp_ctx_t *dp_ctx, mac_table_entry_t *existing)
-{
-    int i;
-
-    if (!existing)
-        return;
-
-    for (i = 0; i < existing->oif_count; i++) {
-        mac_fwd_object_t *fwdobj = existing->oifs[i];
-
-        if (!fwdobj)
-            continue;
-        if (!(fwdobj->flags & MAC_DATA_PLANE))
-            continue;
-
-        assert(fwdobj->fwd_type == L2_FWD_PORT);
-        mac_table_entry_detach_fwd(dp_ctx, existing, fwdobj);
-    }
+    return false;
 }
 
 static void
@@ -189,19 +156,18 @@ dp_mac_table_handle_create(dp_ctx_t *dp_ctx,
                              (uint8_t *)mac_update_msg->mac_addr) :
             mac_table_lookup(mac_table, table_vlan,
                              (uint8_t *)mac_update_msg->mac_addr);
-        had_cp_learned = dp_mac_prepare_dp_learn(dp_ctx, existing, tmpl);
-    } else if (is_bd && is_cp) {
-        existing = dp_bd_mac_lookup(dp_ctx, overlay_vlan,
-                                    (uint8_t *)mac_update_msg->mac_addr);
-        dp_bd_mac_detach_all_dp_nexthops(dp_ctx, existing);
+        had_cp_learned = tmpl->fwd_type == L2_FWD_PORT &&
+                         dp_mac_entry_has_cp_learned(existing);
     }
 
+    /* A CP-learned BD MAC replaces the DP-learned nexthops */
     mac_table_entry_add(dp_ctx, mac_table,
                         mac_update_msg->mac_addr,
                         table_vlan,
                         mac_update_msg->flags,
                         tmpl,
-                        mac_update_msg->ip_addr);
+                        mac_update_msg->ip_addr,
+                        is_bd && is_cp && !is_dp);
 
     /*
      * Notify CP on BD DP learn when:
@@ -252,6 +218,19 @@ dp_mac_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg)
 
     assert(dp_msg->component_type == MAC_TABLE ||
            dp_msg->component_type == BD_MAC_TABLE);
+
+    /* A learn job may have been queued before the BD was deleted */
+    if (dp_msg->component_type == BD_MAC_TABLE &&
+        (mac_update_msg->bd_ifindex >= DP_MAX_INTF ||
+         !dp_ctx->intf_table[mac_update_msg->bd_ifindex] ||
+         !dp_ctx->intf_table[mac_update_msg->bd_ifindex]->mac_table)) {
+
+        tracer(dp_ctx->dptr, DL2SW,
+               "MAC update dropped, there is no BD with ifindex %u\n",
+               mac_update_msg->bd_ifindex);
+        cp2dp_msg_free(dp_msg);
+        return;
+    }
 
     mac_table = (dp_msg->component_type == MAC_TABLE) ?
                 dp_ctx->mac_table :
@@ -442,8 +421,9 @@ dp_fib_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
                 tracer (dp_ctx->dptr, DFIB | DERR, 
                        "FIB[%s] : Failed to add route %s, error: %s\n",
                        fib->name, route_str, fib_error_str(rc));
-                free( nh->fwd_info);
-                XFREE(nh);
+                /* Free the nexthop only if no other route is using it */
+                fib_nh_reference(nh);
+                fib_nh_dereference(dp_ctx, fib, nh);
             } else {
                 tracer (dp_ctx->dptr, DFIB_DET, "FIB[%s] : fib_add_route OK route=%s\n",
                         fib->name, route_str);
@@ -494,6 +474,23 @@ dp_fib_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
     cp2dp_msg_free(dp_msg);
 }
 
+/* Remove the ARP entries learned on an interface which leaves the VRF. Those of a BD are
+ * learned on its ACs. The ones learned from the overlay stay until they age out : they are
+ * on a steering interface, which is shared by all the BDs and never deleted. */
+static void
+dp_vrf_purge_intf_arp_entries(dp_ctx_t *dp_ctx, dp_vrf_t *vrf, dp_intf_t *intf)
+{
+    arp_entry_delete_by_interface(dp_ctx, vrf->arp_table, intf);
+
+    if (intf->if_type != DP_INTF_TYPE_BD)
+        return;
+
+    for (int i = 0; i < MAX_BD_MEMBER_PORTS; i++) {
+        if (intf->mports[i])
+            arp_entry_delete_by_interface(dp_ctx, vrf->arp_table, intf->mports[i]);
+    }
+}
+
 void
 dp_vrf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
 
@@ -528,6 +525,7 @@ dp_vrf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
                     dp_intf_t *intf = dp_ctx->intf_table[msg->ifindex];
                     assert (intf && vrf);
                     assert (!intf->vrf);
+                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     intf->vrf = vrf;
                     tracer (dp_ctx->dptr, DCONF, 
                         "Interface if_name=%s bound to VRF %s, %p\n", intf->if_name, vrf->vrf_name, intf);
@@ -539,7 +537,9 @@ dp_vrf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
                     dp_intf_t *intf = dp_ctx->intf_table[msg->ifindex];
                     assert(intf && vrf);
                     assert(intf->vrf && (intf->vrf == vrf));
+                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     intf->vrf = NULL;
+                    dp_vrf_purge_intf_arp_entries(dp_ctx, vrf, intf);
                     tracer (dp_ctx->dptr, DCONF, 
                         "Interface if_name=%s Unbound from VRF %s\n", intf->if_name, vrf->vrf_name);                    
                 }   
@@ -581,6 +581,8 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
             intf = dp_create_interface(msg->port_id, msg->iftype, 
                         &msg->mac_addr, (uint16_t)msg->vlan_id);
 
+            /* Packet threads can find the interface as soon as it is in a table */
+            intf->dp_ctx = dp_ctx;
             strncpy(intf->if_name, msg->intf_name, sizeof (msg->intf_name));
 
             switch (msg->update_code) {
@@ -588,7 +590,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                 case CP2DP_CODE_INTF_PHYSICAL:
 
                     if (intf->if_type == DP_INTF_TYPE_VLAN) {
-                        dp_insert_vlan_interface (dp_ctx->dp_vlan_intf_ht, intf);
+                        dp_insert_vlan_interface (dp_ctx, intf);
                     }
                     
                     else if (intf->if_type == DP_INTF_TYPE_PHY)
@@ -622,7 +624,6 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
             }
 
             dp_insert_interface(dp_ctx, intf);
-            intf->dp_ctx = dp_ctx;
 
             tracer(dp_ctx->dptr, DCONF, 
                 "Interface if_name=%s created successfully\n",
@@ -653,7 +654,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                             DEFAULT_VLAN_ID,
                             MAC_STATIC,
                             &tmpl,
-                            0);
+                            0, false);
 
                     /* EVPN ARP Suppression Cache init */
                     arp_sup_cache_init(&intf->arp_sup_cache_db);
@@ -673,7 +674,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
             assert (intf);
 
             if (intf->if_type == DP_INTF_TYPE_VLAN) {
-                dp_remove_vlan_interface(dp_ctx->dp_vlan_intf_ht, intf->vlan_id);
+                dp_remove_vlan_interface(dp_ctx, intf->vlan_id);
             }
 
             /* Delink from forwarding table; free after grace period on DP timer. */
@@ -807,6 +808,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                     tracer(dp_ctx->dptr, DCONF, 
                         "Setting switchport on if_name=%s to %d\n",
                         intf->if_name, sw_status->enable ? 1 : 0);
+                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     intf->switchport = sw_status->enable;
                 }
                 break;
@@ -825,7 +827,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                     else {
                         assert (intf->vni_id == vni_msg->vni_id);
                         intf->vni_id = 0;
-                        vlan_vni_ht_remove_mapping(dp_ctx, intf->vni_id);
+                        vlan_vni_ht_remove_mapping(dp_ctx, intf->vlan_id);
                     } 
                 }
                 break;
@@ -858,6 +860,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                     } DP_FOR_ALL_INTF_END;
 
                     if (!vlan_grp_bind->add) {
+                     dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                      intf->l2_mode = DP_LAN_MODE_NONE;   
                     }
 
@@ -914,7 +917,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                 case CP2DP_CODE_ACCESS_INTF_VLAN_ADD: 
                 {
                     dp_intf_t *vlan_intf = dp_look_up_interface_by_vlan_id (
-                            dp_ctx->dp_vlan_intf_ht, msg->vlan_id);
+                            dp_ctx, msg->vlan_id);
                     dp_vlan_bind_port(vlan_intf, intf,  DP_LAN_ACCESS_MODE);
                 }
                  break;
@@ -922,8 +925,8 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                 case CP2DP_CODE_ACCESS_INTF_VLAN_DEL:
                 {
                     dp_intf_t *vlan_intf = dp_look_up_interface_by_vlan_id(
-                        dp_ctx->dp_vlan_intf_ht, msg->vlan_id);
-                    dp_vlan_unbind_port(intf, intf, DP_LAN_ACCESS_MODE, false);
+                        dp_ctx, msg->vlan_id);
+                    dp_vlan_unbind_port(vlan_intf, intf, DP_LAN_ACCESS_MODE, false);
                 }
                 break;
 
@@ -931,6 +934,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                 case CP2DP_CODE_INTF_ACCESS_MODE:
                 {
                     dp_intf_boolean_property_t *bool_msg = (dp_intf_boolean_property_t *)(msg +1);
+                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     if (bool_msg->enable) {
                         intf->l2_mode = DP_LAN_ACCESS_MODE;
                     } else {
@@ -1079,7 +1083,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
 
                     if (asc->add) {
                         memcpy(mac.mac, asc->mac_addr, MAC_ADDR_SIZE);
-                        if (!arp_sup_cache_entry_insert(intf->arp_sup_cache_db,
+                        if (!arp_sup_cache_entry_insert(dp_ctx, intf->arp_sup_cache_db,
                                                        asc->ip_addr, &mac)) {
                             tracer(dp_ctx->dptr, DCONF | DERR,
                                    "ARP_SUP_CACHE: insert failed BD %s IP %s\n",
@@ -1095,7 +1099,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                                    mac.mac[3], mac.mac[4], mac.mac[5]);
                         }
                     } else {
-                        if (!arp_sup_cache_entry_delete(intf->arp_sup_cache_db,
+                        if (!arp_sup_cache_entry_delete(dp_ctx, intf->arp_sup_cache_db,
                                                        asc->ip_addr)) {
                             tracer(dp_ctx->dptr, DCONF | DERR,
                                    "ARP_SUP_CACHE: delete miss BD %s IP %s\n",
@@ -1228,11 +1232,27 @@ dp_generic_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
     cp2dp_msg_free(dp_msg);
 }
 
+/* Is the interface on which an ARP packet was received still in the VRF ? */
+static bool
+dp_arp_iif_is_in_vrf(const dp_intf_t *iif, const dp_vrf_t *vrf)
+{
+    switch (iif->if_type) {
+        case DP_INTF_TYPE_AC:
+            return iif->bd_intf && iif->bd_intf->vrf == vrf;
+        case DP_INTF_TYPE_MPLS_TO_BD_STEER:
+        case DP_INTF_TYPE_SRV6_TO_BD_STEER:
+            /* Shared by all the BDs */
+            return true;
+        default:
+            return iif->vrf == vrf;
+    }
+}
+
 /*
  * dp_arp_table_process_msg — ARP table handler running on dp_ev_dis.
  *
- * ARP_MSG_RESOLVE:   create/update a sane entry for the target IP, append
- *                    the pending mbuf, then send an ARP broadcast request.
+ * ARP_MSG_RESOLVE:   create a sane entry for the target IP, then send an
+ *                    ARP broadcast request.
  * ARP_MSG_UPDATE_FROM_PKT: install/update a full ARP entry from a received
  *                    ARP packet (reply or overheard request).
  * ARP_MSG_DELETE:    remove a specific ARP entry.
@@ -1255,22 +1275,28 @@ dp_arp_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg)
 
     switch (am->op) {
 
-        case ARP_MSG_RESOLVE: {
-            struct rte_mbuf *mbuf = (struct rte_mbuf *)am->mbuf_ptr;
-            /* create_update_arp_sane_entry expects a ref-counted mbuf;
-             * the ref was taken by dp_post_arp_resolve_job and will be
-             * released inside create_update_arp_sane_entry. */
+        case ARP_MSG_RESOLVE:
             create_update_arp_sane_entry(dp_ctx, vrf, vrf->arp_table,
-                                         am->ip_addr, mbuf);
+                                         am->ip_addr);
             send_arp_broadcast_request(dp_ctx, vrf, intf, am->ip_addr);
             break;
-        }
 
         case ARP_MSG_UPDATE_FROM_PKT: {
+            /* The AC may have been unbound since the packet was received */
+            if (intf && am->iif_is_ac)
+                intf = intf->ac_intf;
             if (!intf) {
                 tracer(dp_ctx->dptr, DARP | DERR,
                        "ARP_MSG_UPDATE_FROM_PKT: intf not found for port_id=%u — "
-                       "pending packets will NOT be forwarded\n", am->oif_ifindex);
+                       "ARP entry not updated\n", am->oif_ifindex);
+                break;
+            }
+            /* The job may have been queued before the interface left the VRF, do not
+             * bring back an entry which has just been purged */
+            if (!dp_arp_iif_is_in_vrf(intf, vrf)) {
+                tracer(dp_ctx->dptr, DARP,
+                       "ARP_MSG_UPDATE_FROM_PKT: %s is not in VRF %s anymore — "
+                       "ARP entry not updated\n", intf->if_name, vrf->vrf_name);
                 break;
             }
             /* Build a minimal arp_hdr_t from the message fields. */
@@ -1327,6 +1353,9 @@ cp2dp_task_handler  (event_dispatcher_t *ev_dis,  void *arg, uint32_t arg_size) 
             break;
         case ARP_TABLE:
             dp_arp_table_process_msg(dp_ctx, dp_msg);
+            break;
+        case FLOW_UPDATES:
+            dp_flow_mgr_recv_flow_msg (dp_ctx,  dp_msg);
             break;
         default:
             break;

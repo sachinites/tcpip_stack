@@ -12,6 +12,8 @@
 #include "../../libs/Tracer/tracer.h"
 #include "../../libs/common/cmn_prefix.h"
 #include "../../libs/LinuxMemoryManager/uapi_mm.h"
+#include "../flows/flow_mgr.h"
+#include "../dp_const.h"
 
 inline void 
 fib_set_nh_idx(
@@ -74,6 +76,29 @@ fib_atomic_mtrie_garbage_collector (dp_ctx_t *dp_ctx,
                             (void *)gc_data,
                             sizeof (*gc_data),
                             (FIB_GC_TIMER * 1000), 0);
+}
+
+static void
+fib_route_gc_free_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size) {
+
+    (void)ev_dis;
+    (void)arg_size;
+
+    fib_route_t *route = (fib_route_t *)arg;
+    XFREE(route);
+}
+
+/* Schedule deferred free of a route which has already been removed from the FIB.
+    Forwarding threads may have looked it up just before it was removed. */
+static void
+fib_route_schedule_gc(dp_ctx_t *dp_ctx, fib_route_t *route) {
+
+    timer_register_app_event(DP_TIMER(dp_ctx),
+                             fib_route_gc_free_cbk,
+                             (void *)route,
+                             sizeof(*route),
+                             DP_TABLE_GC_DELAY_MS,
+                             0);
 }
 
 fib_error_t 
@@ -165,6 +190,9 @@ fib_add_route (dp_ctx_t *dp_ctx,
             init_glthread(&route->glue);
             Fglthread_add_last(&fib->u.rts.rt_lst_head, &route->glue);
 
+            /* Flows may have been using a less specific route */
+            dp_flow_mgr_revalidate_l3_flows(dp_ctx, prefix);
+
             tracer (dp_ctx->dptr, DFIB_DET, 
                 "FIB[%s] : Route %s : New route created and installed, Nexthop : %s(%u)\n", 
                 fib->name, route_str, nh_str, nh_idx);
@@ -216,7 +244,7 @@ fib_add_route (dp_ctx_t *dp_ctx,
         
         /* Look up existing route by label */
         uint32_t label = prefix->u.mpls_label;
-        fib_route_t *route = (fib_route_t *)hashtable_search(fib->u.label_ht, &label);
+        fib_route_t *route = fib_label_table_lookup(fib->u.label_tbl, label);
         
         if (!route) {
             /* Route doesn't exist, create new one */
@@ -237,19 +265,15 @@ fib_add_route (dp_ctx_t *dp_ctx,
             /* Initialize ECMP round-robin index */
             route->nh_index = 0;
             
-            /* Insert into hash table */
-            uint32_t *label_key = (uint32_t *)calloc(1, sizeof(uint32_t));
-            *label_key = label;
-            
-            if (!hashtable_insert(fib->u.label_ht, label_key, route)) {
-                XFREE(label_key);
-                XFREE(route);
-                return FIB_ERROR_INSERT_FAILED;
-            }
-            
             /* Add first nexthop */
             fib_set_nh_idx (&route->nh_idx[0], inh_idx, nh_idx);
             route->nhs[0] = nh;
+            
+            /* Insert into label table, forwarding threads use the route from now on */
+            if (!fib_label_table_insert(fib->u.label_tbl, label, route)) {
+                XFREE(route);
+                return FIB_ERROR_INSERT_FAILED;
+            }
             
             /* Reference the nexthop */
             fib_nh_reference(nh);
@@ -290,7 +314,7 @@ fib_add_route (dp_ctx_t *dp_ctx,
             
             /* Add nexthop to ECMP group */
             fib_set_nh_idx (&route->nh_idx[empty_slot], inh_idx, nh_idx);
-            route->nhs[empty_slot] = nh;
+            __atomic_store_n(&route->nhs[empty_slot], nh, __ATOMIC_RELEASE);
             
             /* Reference the nexthop */
             fib_nh_reference(nh);
@@ -372,12 +396,14 @@ fib_del_route (dp_ctx_t *dp_ctx,
             return FIB_ERROR_NEXTHOP_NOT_FOUND;
         }
         
-        /* Dereference the nexthop */
-        fib_nh_dereference(fib, route->nhs[nh_slot]);
-        
-        /* Remove nexthop from route */
-        route->nhs[nh_slot] = NULL;
+        /* Remove nexthop from route first, so that forwarding threads cannot
+           pick it up anymore once its grace period has started */
+        fib_nh_t *nh = route->nhs[nh_slot];
+        __atomic_store_n(&route->nhs[nh_slot], (fib_nh_t *)NULL, __ATOMIC_RELEASE);
         route->nh_idx[nh_slot] = 0;
+
+        /* Dereference the nexthop */
+        fib_nh_dereference(dp_ctx, fib, nh);
         
         /* Check if route still has any nexthops */
         int remaining_nhs = 0;
@@ -421,18 +447,21 @@ fib_del_route (dp_ctx_t *dp_ctx,
             /* Remove from list*/
             remove_Fglthread(&fib->u.rts.rt_lst_head, &route->glue);
 
-            /* Free route structure */
+            /* Free route structure after the grace period */
             tracer (dp_ctx->dptr, DFIB_DET, 
                 "FIB[%s] : Route %s Deleted. No remaining nexthops\n", 
                 fib->name, route_str);
-            XFREE(route);
+            fib_route_schedule_gc(dp_ctx, route);
         }
+
+        /* The nexthop, or the route, is not used anymore for these destinations */
+        dp_flow_mgr_revalidate_l3_flows(dp_ctx, prefix);
         
     } else if (prefix->afi == AF_LABEL) {
         
         /* Look up existing route by label */
         uint32_t label = prefix->u.mpls_label;
-        fib_route_t *route = (fib_route_t *)hashtable_search(fib->u.label_ht, &label);
+        fib_route_t *route = fib_label_table_lookup(fib->u.label_tbl, label);
         
         if (!route) {
 
@@ -462,12 +491,14 @@ fib_del_route (dp_ctx_t *dp_ctx,
             return FIB_ERROR_NEXTHOP_NOT_FOUND;
         }
         
-        /* Dereference the nexthop */
-        fib_nh_dereference(fib, route->nhs[nh_slot]);
-        
-        /* Remove nexthop from route */
-        route->nhs[nh_slot] = NULL;
+        /* Remove nexthop from route first, so that forwarding threads cannot
+           pick it up anymore once its grace period has started */
+        fib_nh_t *nh = route->nhs[nh_slot];
+        __atomic_store_n(&route->nhs[nh_slot], (fib_nh_t *)NULL, __ATOMIC_RELEASE);
         route->nh_idx[nh_slot] = 0;
+
+        /* Dereference the nexthop */
+        fib_nh_dereference(dp_ctx, fib, nh);
         
         /* Check if route still has any nexthops */
         int remaining_nhs = 0;
@@ -484,18 +515,16 @@ fib_del_route (dp_ctx_t *dp_ctx,
         /* If no nexthops remain, delete the route */
         if (remaining_nhs == 0) {
             
-            /* Remove from hash table */
-            void *removed_route = hashtable_remove(fib->u.label_ht, &label);
+            /* Remove from label table */
+            fib_route_t *removed_route = fib_label_table_remove(fib->u.label_tbl, label);
             
             assert (removed_route == route);
             
-            /* Free route structure */
+            /* Free route structure after the grace period */
             tracer (dp_ctx->dptr, DFIB_DET, 
                 "FIB[%s] : Route %s Deleted. No remaining nexthops\n", 
                 fib->name, route_str);
-            XFREE(route);
-            
-            /* Note: The hash table key is owned by the hash table and will be freed when it's destroyed */
+            fib_route_schedule_gc(dp_ctx, route);
         }
         
     } else {

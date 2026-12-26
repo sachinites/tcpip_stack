@@ -46,6 +46,9 @@
 
 extern graph_t *topo;
 
+extern void
+dp_flow_build_show_cli_tree(param_t *data_path);
+
 /* Command codes for show data-path subcommands */
 #define CMDCODE_SHOW_DP_VRF_TABLE        1
 #define CMDCODE_SHOW_DP_INTF_TABLE       2
@@ -370,6 +373,9 @@ dp_show_intf_classifiers(dp_intf_t *intf)
 
 /* -----  L2 forwarding object database dump  ----- */
 
+/* The trees have no lock and are not safe for concurrent readers, hence they are
+ * walked on dp_ev_dis, which is the only thread to modify them. */
+
 static const char *
 l2_fwd_type_str(L2_FWD_TYPE_T fwd_type)
 {
@@ -558,6 +564,10 @@ dp_show_handler(int64_t cmdcode, Stack_t *tlv_stack, op_mode enable_or_disable)
     node = node_get_node_by_name(topo, node_name);
     dp_ctx = node->dp_ctx;
 
+    /* Ensured by CLI_F_DATA_PLANE, every command below must be registered with it.
+     * Hence print directly here, no need to post a job to dp_ev_dis. */
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+
     switch (cmdcode) {
 
     case CMDCODE_SHOW_DP_VRF_TABLE: {
@@ -658,15 +668,12 @@ dp_show_handler(int64_t cmdcode, Stack_t *tlv_stack, op_mode enable_or_disable)
     {
         const char *arp_vrf = vrf_name ? (const char *)vrf_name : DEF_VRF_NAME;
 
-        arp_table_t *arp_table = dp_vrf_get_arp_cache(dp_ctx, (char *)arp_vrf);
-        
-        if (!arp_table) {
+        if (!dp_vrf_get_arp_cache(dp_ctx, (char *)arp_vrf)) {
             cprintf("Error: ARP cache not found for VRF '%s'\n", arp_vrf);
             return -1;
         }
 
-        /* Route through dp_ev_dis for consistent view (no races with hash writers) */
-        dp_show_arp_table_sync(dp_ctx, (void *)arp_table);
+        dp_show_arp_table_sync(dp_ctx, arp_vrf);
         break;
     }
 
@@ -827,7 +834,6 @@ dp_show_mac_handler(int64_t cmdcode, Stack_t *tlv_stack,
         return -1;
     }
 
-    /* Route through dp_ev_dis for consistent view (no races with hash writers) */
     dp_show_mac_table_sync(node->dp_ctx, vlan_id);
     return 0;
 }
@@ -844,6 +850,9 @@ dp_build_dp_show_cli_tree(param_t *node_name)
     static param_t data_path;
     init_param(&data_path, CMD, "data-path", NULL, NULL, INVALID, NULL, "Datapath information");
     libcli_register_param(node_name, &data_path);
+
+    /* show node <node-name> data-path flows */
+    dp_flow_build_show_cli_tree(&data_path);
 
     {
         /*show <node-name> data-path mac ...*/

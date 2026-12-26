@@ -20,6 +20,9 @@
 #include "../../dp-program/dp-prog-struct.h"
 #include "../../Layer3/layer3.h"
 #include "../../Layer3/ipv6/ipv6-fwd.h"
+#include "../../flows/flow_mgp_ipc.h"
+#include "../../dp_const.h"
+#include "../../../libs/libtimer/WheelTimer.h"
 
 extern void
 dp_demote_pkt_to_layer2(dp_ctx_t *dp_ctx,
@@ -440,7 +443,9 @@ l2_port_forwarding (dp_ctx_t *dp_ctx,
     if (!oif) return;
     ingress = pkt_mbuf_get_ingress_intf(dp_ctx, mbuf);
     if (oif == ingress) return;
-    dp_send_pkt_out(dp_ctx, oif->ac_intf ? oif->ac_intf : oif, mbuf, 0);
+    /* Read once, dp_ev_dis may delete the AC at any time */
+    dp_intf_t *ac = DP_INTF_PTR_LOAD(oif->ac_intf);
+    dp_send_pkt_out(dp_ctx, ac ? ac : oif, mbuf, 0);
 }
 
 static void
@@ -462,7 +467,7 @@ l2_rmac_forwarding (dp_ctx_t *dp_ctx,
         vlan_hdr = is_pkt_vlan_tagged(eth_hdr);
         if (vlan_hdr) {
             vlan_intf = dp_look_up_interface_by_vlan_id(
-                            dp_ctx->dp_vlan_intf_ht,
+                            dp_ctx,
                             (uint16_t)GET_802_1Q_VLAN_ID(vlan_hdr));
             if (vlan_intf)
                 vlan_bd_port = vlan_intf->port_id;
@@ -767,6 +772,27 @@ mac_fwd_object_reference (mac_fwd_object_t *fwd_obj)
     fwd_obj->ref_count++;
 }
 
+static void
+mac_fwd_object_gc_free_cbk (event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size)
+{
+    (void)ev_dis;
+    (void)arg_size;
+
+    mac_fwd_object_t *fwd_obj = (mac_fwd_object_t *)arg;
+
+    mac_fwd_object_free_owned(fwd_obj);
+    XFREE(fwd_obj);
+}
+
+/* Schedule deferred free of an object which is not used by any MAC entry anymore.
+    Forwarding threads may still be using it, including its label stack / SID list. */
+static void
+mac_fwd_object_schedule_gc (dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj)
+{
+    dp_defer_free(dp_ctx, mac_fwd_object_gc_free_cbk, (void *)fwd_obj);
+}
+
+/* The caller must have removed fwd_obj from the MAC entry already */
 void
 mac_fwd_object_dereference (dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj)
 {
@@ -779,8 +805,9 @@ mac_fwd_object_dereference (dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj)
 
 
     assert(avltree_remove(&fwd_obj->glue, dp_ctx->l2_fwd_obj_tree[fwd_obj->fwd_type]));
-    mac_fwd_object_free_owned(fwd_obj);
-    XFREE(fwd_obj);
+    /* Flows using this object are now stale */
+    dp_flow_mgr_ipc_send_l2_nh_del(dp_ctx, fwd_obj->idx);
+    mac_fwd_object_schedule_gc(dp_ctx, fwd_obj);
 }
 
 void
@@ -902,6 +929,21 @@ dp_mac_fwd_object_init_from_spec (dp_ctx_t *dp_ctx,
     }
 }
 
+/* Unique across all types and all dp_ctx (each has its own DP thread, hence
+    atomic). 0 is never returned, it means 'no L2 nexthop' */
+static uint32_t
+l2_fwd_object_new_idx (void)
+{
+    static uint32_t last_idx;
+    uint32_t idx;
+
+    do {
+        idx = __atomic_add_fetch(&last_idx, 1, __ATOMIC_RELAXED);
+    } while (!idx);
+
+    return idx;
+}
+
 mac_fwd_object_t *
 dp_l2fwd_object_acquire (dp_ctx_t *dp_ctx, mac_fwd_object_t *tmplate)
 {
@@ -922,6 +964,8 @@ dp_l2fwd_object_acquire (dp_ctx_t *dp_ctx, mac_fwd_object_t *tmplate)
     obj = mac_fwd_object_clone(tmplate, NULL);
     if (!obj)
         return NULL;
+
+    obj->idx = l2_fwd_object_new_idx();
 
     if (!dp_ctx_insert_fwd_object(tree, obj)) {
         found = dp_ctx_lookup_mac_fwd_object(tree, tmplate);

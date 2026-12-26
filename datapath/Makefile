@@ -22,6 +22,8 @@ OBJS=dp_init.o \
 	 dp_utils.o \
 	 dp_uapi.o \
 	 dp_table_gc.o \
+	 dp_hash_gc.o \
+	 dp_defer_free.o \
 	 dpcp_cmn_fake.o \
 	 Interface/dp_intf_store.o \
 	 Interface/dp_intf_recv_xmit.o \
@@ -53,6 +55,10 @@ OBJS=dp_init.o \
 	 dp-program/dp-prog-api.o \
 	 dp-program/dp_msg_tr.o \
 	 classifier/pkt_classifier.o \
+	 flows/dp_flow.o \
+	 flows/flow_cli.o \
+	 flows/flow_mgr.o \
+	 flows/flow_mgr_ipc.o \
 
 all: $(TARGET)
 
@@ -119,6 +125,9 @@ Layer3/L3vpn/%.o: Layer3/L3vpn/%.cpp
 classifier/%.o: classifier/%.cpp
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+flows/%.o: flows/%.cpp
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET)
 	rm -f *.o *.d
@@ -139,6 +148,7 @@ clean:
 	rm -f Layer3/vpnv4/*.o
 	rm -f dp-program/*.o
 	rm -f classifier/*.o
+	rm -f flows/*.o
 	
 -include $(OBJS:.o=.d)
 

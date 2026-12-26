@@ -83,15 +83,14 @@ l2_forward_ip_packet(dp_ctx_t *dp_ctx,
                 "VRF %s: Nexthop : %s : ARP not yet resolved, posting ARP_RESOLVE job\n",
                 vrf->vrf_name, next_hop_ip_str);
             /*
-             * ARP not yet resolved (or pending).  Ref the mbuf and post an
-             * ARP_RESOLVE job to dp_ev_dis.  dp_ev_dis will:
-             *  1. Create/update the sane entry and queue the mbuf.
+             * ARP not yet resolved (or pending).  Post an ARP_RESOLVE job to
+             * dp_ev_dis.  dp_ev_dis will:
+             *  1. Create the sane entry.
              *  2. Send an ARP broadcast request.
-             * The packet will be forwarded when the ARP reply arrives.
+             * The packet is black holed, it is not queued by design.
              */
-            //pkt_mbuf_ref_inc(mbuf);
             dp_post_arp_resolve_job(dp_ctx, vrf, oif->port_id,
-                                    next_hop_ip, NULL);
+                                    next_hop_ip);
             return;
         }
 
@@ -143,11 +142,11 @@ l2_forward_ip_packet(dp_ctx_t *dp_ctx,
     arp_entry = arp_table_lookup(vrf->arp_table, next_hop_ip);
 
     if ((!arp_entry || arp_entry_sane(arp_entry))) {
-        /* ARP not yet resolved — post resolve job to dp_ev_dis. */
-        pkt_mbuf_ref_inc(mbuf);
+        /* ARP not yet resolved — post resolve job to dp_ev_dis. The packet
+         * is black holed, it is not queued by design. */
         dp_post_arp_resolve_job(dp_ctx, vrf,
                                 oif ? oif->port_id : 0,
-                                next_hop_ip, mbuf);
+                                next_hop_ip);
         return;
     }
 
@@ -493,11 +492,13 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
     }
 
     /* Handle Reception on Attachment Circuits ACs*/
-    if (interface->ac_intf) {
+    /* Read once, dp_ev_dis may delete the AC at any time */
+    dp_intf_t *ac = DP_INTF_PTR_LOAD(interface->ac_intf);
+    if (ac) {
 
-        dp_intf_t *ac = interface->ac_intf;
+        dp_intf_t *bd_intf = DP_INTF_PTR_LOAD(ac->bd_intf);
 
-        if (!ac->bd_intf ) {
+        if (!bd_intf) {
 
             ac->recvd_pkt_dropped++;
             pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
@@ -506,12 +507,12 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
             return false;
         }
 
-        if (!ac->bd_intf->is_up) {
+        if (!bd_intf->is_up) {
 
-            ac->bd_intf->recvd_pkt_dropped++;
+            bd_intf->recvd_pkt_dropped++;
             pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
                 "Error : Pkt : %s dropped. Reciepient BD %s is not admin up.\n",
-                pkt_mbuf_str(mbuf), ac->bd_intf->if_name);
+                pkt_mbuf_str(mbuf), bd_intf->if_name);
             return false;
         }
 
@@ -526,12 +527,28 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
     }
 
 
+    /* Read once, dp_ev_dis may change the mode or unbind the vlan at any time */
+    DP_IntfL2Mode l2_mode = __atomic_load_n(&interface->l2_mode, __ATOMIC_ACQUIRE);
+    dp_intf_t *access_vlan_intf = 
+        __atomic_load_n(&interface->vlan_intf, __ATOMIC_ACQUIRE);
+
+    /* Access mode is configured, but the interface is not bound to its
+     * vlan yet, or not anymore */
+    if (l2_mode == DP_LAN_ACCESS_MODE && !access_vlan_intf) {
+
+        interface->recvd_pkt_dropped++;
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
+            "Error : Pkt : %s dropped. Access interface %s is not bound to a vlan.\n",
+            pkt_mbuf_str(mbuf), interface->if_name);
+        return false;
+    }
+
     /* If interface is working in ACCESS mode but at the
      * same time not operating within a vlan, then it must
      * accept untagged packet only*/
 
-    if (interface->l2_mode == DP_LAN_ACCESS_MODE &&
-         interface->vlan_intf->vlan_id == 0) {
+    if (l2_mode == DP_LAN_ACCESS_MODE &&
+         access_vlan_intf->vlan_id == 0) {
 
         if(!vlan_8021q_hdr)
             return true;    /*case 3*/
@@ -554,9 +571,9 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
     uint16_t intf_vlan_id = 0,
                  pkt_vlan_id = 0;
 
-    if (interface->l2_mode == DP_LAN_ACCESS_MODE){
+    if (l2_mode == DP_LAN_ACCESS_MODE){
         
-        intf_vlan_id = interface->vlan_intf->vlan_id;
+        intf_vlan_id = access_vlan_intf->vlan_id;
 
         if(!vlan_8021q_hdr && intf_vlan_id){
             *output_vlan_id = intf_vlan_id;
@@ -587,7 +604,7 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
     /* if interface is operating in a TRUNK mode, then it must discard all untagged
      * frames*/
     
-    if(interface->l2_mode == DP_LAN_TRUNK_MODE){
+    if(l2_mode == DP_LAN_TRUNK_MODE){
        
         if(!vlan_8021q_hdr){
             /*case 7 & 8*/
@@ -603,7 +620,7 @@ l2_frame_recv_qualify_on_interface( dp_ctx_t *dp_ctx,
     /* if interface is operating in a TRUNK mode, then it must accept the frame
      * which are tagged with any vlan-id in which interface is operating.*/
 
-    if((interface->l2_mode == DP_LAN_TRUNK_MODE) && 
+    if((l2_mode == DP_LAN_TRUNK_MODE) && 
             vlan_8021q_hdr){
         
         pkt_vlan_id = (uint16_t)GET_802_1Q_VLAN_ID(vlan_8021q_hdr);

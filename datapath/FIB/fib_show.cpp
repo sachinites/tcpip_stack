@@ -10,8 +10,6 @@
 #include "../../libs/common/cmn_prefix.h"
 #include "../../libs/mtrie/mtrie.h"
 #include "../../libs/mtrie/atomic_mtrie.h"
-#include "../../libs/c-hashtable/hashtable.h"
-#include "../../libs/c-hashtable/hashtable_itr.h"
 #include "../../libs/common/mpls_lstack.h"
 #include "../../RTM/rtm_fib_common.h"
 #include "../../utils.h"
@@ -366,16 +364,15 @@ fib_show_routes(dp_ctx_t *dp_ctx, fib_t *fib) {
         
     } else if (fib->afi == AF_LABEL) {
         
-        if (!hashtable_count(fib->u.label_ht)) {
+        if (!fib->u.label_tbl->count) {
             cprintf("Total Routes: 0\n");
             return;
         }
 
-        hashtable_itr *itr = hashtable_iterator(fib->u.label_ht);
+        uint32_t iter = 0;
+        fib_route_t *route;
 
-        do {
-            fib_route_t *route = (fib_route_t *)hashtable_iterator_value(itr);
-            if (!route) break;
+        while ((route = fib_label_table_next(fib->u.label_tbl, &iter))) {
             
             route_count++;
             
@@ -394,7 +391,6 @@ fib_show_routes(dp_ctx_t *dp_ctx, fib_t *fib) {
             
             if (active_nh_count == 0) {
                 cprintf("  No nexthops\n\n");
-                hashtable_iterator_advance(itr);
                 continue;
             }
             
@@ -450,9 +446,7 @@ fib_show_routes(dp_ctx_t *dp_ctx, fib_t *fib) {
                 printw("\n");
             }
             
-        } while (hashtable_iterator_advance(itr));
-
-        free(itr);
+        }
     }
     
     /* Print summary */
@@ -477,16 +471,15 @@ fib_show_routes_brief(dp_ctx_t *dp_ctx, fib_t *fib) {
                 "----------", "----------------------------",
                 "------------------", "----------------", "--------");
 
-        if (!hashtable_count(fib->u.label_ht)) {
+        if (!fib->u.label_tbl->count) {
             cprintf("Total Labels: 0\n");
             return;
         }
 
-        hashtable_itr *itr = hashtable_iterator(fib->u.label_ht);
+        uint32_t iter = 0;
+        fib_route_t *route;
 
-        do {
-            fib_route_t *route = (fib_route_t *)hashtable_iterator_value(itr);
-            if (!route) break;
+        while ((route = fib_label_table_next(fib->u.label_tbl, &iter))) {
 
             route_count++;
 
@@ -500,7 +493,6 @@ fib_show_routes_brief(dp_ctx_t *dp_ctx, fib_t *fib) {
             if (active_nh_count == 0) {
                 cprintf("%-10u %-28.28s %-18.18s %-16.16s %-8s\n",
                         local_label, "-", "-", "-", "-");
-                hashtable_iterator_advance(itr);
                 continue;
             }
 
@@ -533,9 +525,7 @@ fib_show_routes_brief(dp_ctx_t *dp_ctx, fib_t *fib) {
                 fib_show_nh_extra_encap(fi, "           ");
             }
 
-        } while (hashtable_iterator_advance(itr));
-
-        free(itr);
+        }
 
         cprintf("%-10s %-28s %-18s %-16s %-8s\n",
                 "----------", "----------------------------",

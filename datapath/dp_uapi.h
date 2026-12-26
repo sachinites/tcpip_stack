@@ -128,14 +128,13 @@ dp_post_bd_mac_learn_job(dp_ctx_t *dp_ctx,
                       
 /*
  * Post an ARP resolution job to dp_ev_dis.
- * mbuf MUST already be ref-incremented by the caller (pkt_mbuf_ref_inc).
- * dp_ev_dis handler will create/update a sane entry + send ARP request.
+ * dp_ev_dis handler will create a sane entry + send ARP request.
+ * The packet which triggered ARP is not handed over: it is black holed.
  */
 void dp_post_arp_resolve_job(dp_ctx_t *dp_ctx,
                              dp_vrf_t *vrf,
                              uint32_t oif_ifindex,
-                             uint32_t target_ip,
-                             struct rte_mbuf *mbuf);
+                             uint32_t target_ip);
 
 /*
  * Post an ARP table update job (from received ARP reply/request) to dp_ev_dis.
@@ -143,20 +142,19 @@ void dp_post_arp_resolve_job(dp_ctx_t *dp_ctx,
  */
 void dp_post_arp_update_from_pkt_job(dp_ctx_t *dp_ctx,
                                      dp_vrf_t *vrf,
-                                     uint32_t iif_ifindex,
+                                     dp_intf_t *iif,
                                      uint32_t sender_ip,
                                      uint8_t *sender_mac);
 
 /*
- * CLI/management helpers — synchronous, block until dp_ev_dis executes them.
- * Safe to call from any thread (CP, CLI, etc.).
+ * CLI/management helpers.
  */
 
-/* Show the MAC table on dp_ev_dis and return.  vlan_id=0 shows all VLANs. */
+/* Show the global MAC table, on dp_ev_dis only.  vlan_id=0 shows all VLANs. */
 void dp_show_mac_table_sync(dp_ctx_t *dp_ctx, uint16_t vlan_id);
 
-/* Show the ARP table for the given arp_table_t on dp_ev_dis and return. */
-void dp_show_arp_table_sync(dp_ctx_t *dp_ctx, void *arp_table);
+/* Show the ARP table of the VRF, on dp_ev_dis only. */
+void dp_show_arp_table_sync(dp_ctx_t *dp_ctx, const char *vrf_name);
 
 /* Send an ARP broadcast request for ip_addr (CLI-originated resolve).
  * Runs on dp_ev_dis (sync).  vrf=NULL uses the default VRF. */

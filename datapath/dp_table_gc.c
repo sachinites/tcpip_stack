@@ -1,7 +1,7 @@
 /*
  * =============================================================================
  * File: dp_table_gc.c
- * Description: Periodic GC scan for ARP and MAC table entries.
+ * Description: Periodic GC scans for ARP and MAC table entries.
  * =============================================================================
  */
 
@@ -17,6 +17,7 @@
 
 #include "dp_ctx.h"
 #include "dp_table_gc.h"
+#include "Interface/dp_intf.h"
 #include "Layer2/arp/arp.h"
 #include "Layer2/switching/mac_table.h"
 #include "Vrfs/dp_vrf.h"
@@ -25,6 +26,8 @@
 /* Forward declaration of the callback so start/stop can reference it. */
 static void dp_table_gc_scan_cbk(event_dispatcher_t *ev_dis,
                                    void *arg, uint32_t arg_size);
+static void dp_mac_aging_scan_cbk(event_dispatcher_t *ev_dis,
+                                  void *arg, uint32_t arg_size);
 
 /* -------------------------------------------------------------------------
  * ARP table scan
@@ -79,42 +82,83 @@ dp_all_arp_tables_gc_scan(dp_ctx_t *dp_ctx, time_t now)
  * MAC table scan
  * ---------------------------------------------------------------------- */
 
-static void
-dp_mac_table_gc_scan(dp_ctx_t *dp_ctx, time_t now)
+/* Static MACs never age. Neither do the MACs installed by the control plane, which
+ * withdraws them itself and would not install them again. An entry which also has
+ * a DP-learned nexthop ages once the control plane has withdrawn its own. */
+static bool
+dp_mac_entry_is_expired(const mac_table_entry_t *entry, time_t now)
 {
-    mac_table_t *mac_table = dp_ctx->mac_table;
-    if (!mac_table || !mac_table->hash) return;
+    time_t lu;
 
+    if (entry->flags & (MAC_STATIC | EVPN_CONTROL_PLANE | VPLS_CONTROL_PLANE))
+        return false;
+
+    lu = __atomic_load_n(&entry->last_used, __ATOMIC_RELAXED);
+    return lu == 0 || (now - lu) >= DP_MAC_AGING_SECS;
+}
+
+/* bd_ifindex : 0 for the VLAN MAC table */
+static void
+dp_mac_table_aging_scan(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
+                        uint32_t bd_ifindex, time_t now)
+{
     uint32_t next = 0;
     const void *key;
     void *data;
-
     mac_table_entry_t *expired[DP_TABLE_GC_MAX_BATCH];
-    int n = 0;
+    int n;
 
-    while (n < DP_TABLE_GC_MAX_BATCH &&
-           rte_hash_iterate(mac_table->hash, &key, &data, &next) >= 0) {
-        mac_table_entry_t *entry = (mac_table_entry_t *)data;
-        if (!entry || (entry->flags & MAC_STATIC)) continue;
-        time_t lu = __atomic_load_n(&entry->last_used, __ATOMIC_RELAXED);
-        if (lu == 0 || (now - lu) >= DP_TABLE_SCAN_INTERVAL_SECS)
-            expired[n++] = entry;
-    }
+    if (!mac_table || !mac_table->hash) return;
 
-    for (int i = 0; i < n; i++) {
-        tracer(dp_ctx->dptr, DL2SW | DTIMER,
-               "GC scan: MAC [%d %02x:%02x:%02x:%02x:%02x:%02x] idle >= %ds — deleting\n",
-               expired[i]->vlan_id,
-               expired[i]->mac.mac[0], expired[i]->mac.mac[1],
-               expired[i]->mac.mac[2], expired[i]->mac.mac[3],
-               expired[i]->mac.mac[4], expired[i]->mac.mac[5],
-               DP_TABLE_SCAN_INTERVAL_SECS);
-        mac_table_gc_delete_entry(dp_ctx, mac_table, expired[i]);
+    /* Collect a batch, delete it, and go on with the rest of the table */
+    do {
+        n = 0;
+        while (n < DP_TABLE_GC_MAX_BATCH &&
+               rte_hash_iterate(mac_table->hash, &key, &data, &next) >= 0) {
+            mac_table_entry_t *entry = (mac_table_entry_t *)data;
+            if (entry && dp_mac_entry_is_expired(entry, now))
+                expired[n++] = entry;
+        }
+
+        for (int i = 0; i < n; i++) {
+
+            /* CP was notified when the MAC was learned, and withdraws its route now.
+             * If its queue is full, keep the remaining MACs until the next scan,
+             * otherwise CP would advertise them forever. */
+            if (bd_ifindex &&
+                !dp_bd_mac_notify_cp(dp_ctx, bd_ifindex, expired[i]->mac.mac,
+                                     false, expired[i]->ip_addr))
+                return;
+
+            tracer(dp_ctx->dptr, DL2SW | DTIMER,
+                   "MAC aging: [%s %u %02x:%02x:%02x:%02x:%02x:%02x] idle >= %ds — deleting\n",
+                   bd_ifindex ? "BD" : "VLAN",
+                   bd_ifindex ? bd_ifindex : expired[i]->vlan_id,
+                   expired[i]->mac.mac[0], expired[i]->mac.mac[1],
+                   expired[i]->mac.mac[2], expired[i]->mac.mac[3],
+                   expired[i]->mac.mac[4], expired[i]->mac.mac[5],
+                   DP_MAC_AGING_SECS);
+
+            mac_table_gc_delete_entry(dp_ctx, mac_table, expired[i]);
+        }
+    } while (n == DP_TABLE_GC_MAX_BATCH);
+}
+
+static void
+dp_all_mac_tables_aging_scan(dp_ctx_t *dp_ctx, time_t now)
+{
+    dp_mac_table_aging_scan(dp_ctx, dp_ctx->mac_table, 0, now);
+
+    for (uint32_t i = 0; i < DP_MAX_INTF; i++) {
+        dp_intf_t *intf = dp_ctx->intf_table[i];
+
+        if (intf && intf->if_type == DP_INTF_TYPE_BD)
+            dp_mac_table_aging_scan(dp_ctx, intf->mac_table, i, now);
     }
 }
 
 /* -------------------------------------------------------------------------
- * Scan callback — runs on dp_ev_dis every DP_TABLE_SCAN_INTERVAL_SECS
+ * Scan callbacks — on dp_ev_dis. ARP : every DP_TABLE_SCAN_INTERVAL_SECS
  * ---------------------------------------------------------------------- */
 
 static void
@@ -129,11 +173,25 @@ dp_table_gc_scan_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size)
     if (!dp_ctx) return;
     time_t now = time(NULL);
 
-    tracer(dp_ctx->dptr, DARP | DL2SW | DTIMER,
-           "DP table GC scan: scanning ARP and MAC tables\n");
+    tracer(dp_ctx->dptr, DARP | DTIMER,
+           "DP table GC scan: scanning ARP tables\n");
 
-    dp_mac_table_gc_scan(dp_ctx, now);
     dp_all_arp_tables_gc_scan(dp_ctx, now);
+}
+
+/* Runs on dp_ev_dis every DP_MAC_AGING_SCAN_INTERVAL_SECS */
+static void
+dp_mac_aging_scan_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size)
+{
+    (void)arg;
+    (void)arg_size;
+
+    if (!ev_dis) return;
+
+    dp_ctx_t *dp_ctx = (dp_ctx_t *)ev_dis->app_data;
+    if (!dp_ctx) return;
+
+    dp_all_mac_tables_aging_scan(dp_ctx, time(NULL));
 }
 
 /* -------------------------------------------------------------------------
@@ -149,6 +207,13 @@ dp_table_gc_start(dp_ctx_t *dp_ctx)
         NULL, 0,
         (uint32_t)DP_TABLE_SCAN_INTERVAL_SECS * 1000,
         1);
+
+    dp_ctx->mac_aging_timer = timer_register_app_event(
+        DP_TIMER(dp_ctx),
+        dp_mac_aging_scan_cbk,
+        NULL, 0,
+        (uint32_t)DP_MAC_AGING_SCAN_INTERVAL_SECS * 1000,
+        1);
 }
 
 void
@@ -157,5 +222,9 @@ dp_table_gc_stop(dp_ctx_t *dp_ctx)
     if (dp_ctx->table_scan_timer) {
         timer_de_register_app_event(dp_ctx->table_scan_timer);
         dp_ctx->table_scan_timer = NULL;
+    }
+    if (dp_ctx->mac_aging_timer) {
+        timer_de_register_app_event(dp_ctx->mac_aging_timer);
+        dp_ctx->mac_aging_timer = NULL;
     }
 }

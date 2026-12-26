@@ -9,7 +9,7 @@
  *   - Starts the main DP event dispatcher (and optionally pins to a core).
  *   - Starts a separate purger dispatcher for object cleanup.
  *   - Initializes packet queues (recv, CP-to-DP xmit, IPC), wheel timer,
- *     tracer, MAC table, interface/VRF/VLAN hashtables, vlan_vni_ht, netfilter
+ *     tracer, MAC table, interface/VRF/VLAN tables, vlan_vni_ht, netfilter
  *     hooks, L2 proto registration, and packet logging. Special interface
  *     pointers and default_vrf are left for the control plane to set.
  * =============================================================================
@@ -30,16 +30,15 @@
 #include <rte_ethdev.h>
 #include <assert.h>
 #include "dp_uapi.h"
+#include "flows/flow_mgr.h"
 #include "../libs/pkt-block/pkt_mbuf.h"
 #include "../libs/Numa/Numa.h"
 
-typedef struct hashtable hashtable_t;
 typedef struct nf_hook_db_ nf_hook_db_t;
 
 extern int cprintf (const char* format, ...);
 
 extern void dp_init_vrf_table(dp_ctx_t *dp_ctx);
-extern void dp_init_vlan_intf_hashtable(hashtable_t **ht);
 extern int debug_infra_tracer_bits_to_str(char *buffer, uint64_t bits);
 extern void dp_pkt_recvr_job_cbk(event_dispatcher_t *ev_dis,
                                  void *pkt, uint32_t pkt_size);
@@ -193,17 +192,19 @@ dp_uapi_ctx_init(dp_ctx_t **_dp_ctx, void *arg, char *ctx_name)
                                debug_infra_tracer_bits_to_str);
     tracer_enable_file_logging(dp_ctx->dptr, true);
 
-    /* Initialize MAC table and hashtables */
+    /* Initialize MAC table and lookup tables */
     init_mac_table(&(dp_ctx->mac_table), dp_ctx->ctx_name, NULL);
     memset(dp_ctx->intf_table, 0, sizeof(dp_ctx->intf_table));
     dp_init_vrf_table(dp_ctx);
-    dp_init_vlan_intf_hashtable(&dp_ctx->dp_vlan_intf_ht);
+    memset(dp_ctx->vlan_intf_table, 0, sizeof(dp_ctx->vlan_intf_table));
     dp_ctx->vlan_vni_ht.store(nullptr);
 
-    /* Start the single periodic GC scan timer (replaces per-entry timers). */
+    /* Start the periodic ARP and MAC scan timers (replace per-entry timers). */
     dp_table_gc_start(dp_ctx);
 
     dp_l2fwd_objects_init(dp_ctx);
+
+    dp_flow_mgr_init(dp_ctx);
 
     /* Netfilter (L3) and L2 protocol registration */
     nf_init_netfilters(&dp_ctx->nf_hook_db);

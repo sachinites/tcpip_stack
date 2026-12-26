@@ -20,6 +20,13 @@ BUILD_TIMER := .build_timer
 
 # GoBGP gRPC: set to 1 to link libgrpc_wrapper.a, 0 to use weak stubs (default).
 GOBGP_GRPC ?= 0
+# Private protobuf 27.3 / gRPC 1.66.2 install; ignored if absent (falls back to system pkg-config path).
+GRPC_PREFIX ?= $(HOME)/sdk/grpc-1.66.2
+ifeq ($(GOBGP_GRPC),1)
+ifneq ($(wildcard $(GRPC_PREFIX)/lib/pkgconfig/grpc++.pc),)
+export PKG_CONFIG_PATH := $(GRPC_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+endif
+endif
 GOBGP_GRPC_CPPFLAGS = -std=c++17 -ILayer5/gobgp -ILayer5/gobgp/gobgp-grpc/generated $(shell pkg-config --cflags grpc++ protobuf 2>/dev/null)
 GOBGP_GRPC_LIBS =
 ifeq ($(GOBGP_GRPC),1)

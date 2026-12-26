@@ -10,9 +10,12 @@
 #include "../../libs/Tree/libtree.h"
 #include "../../libs/mtrie/mtrie.h"
 #include "../../libs/mtrie/atomic_mtrie.h"
-#include "../../libs/c-hashtable/hashtable.h"
 #include "../Interface/intf_cons.h"
 #include "../Interface/dp_intf.h"
+#include "../flows/flow_mgp_ipc.h"
+#include "../dp_ctx.h"
+#include "../dp_const.h"
+#include "../../libs/libtimer/WheelTimer.h"
 
 static bool
 fib_nh_oif_is_xconnect_steer(dp_intf_t *oif) {
@@ -166,19 +169,46 @@ fib_nh_reference(fib_nh_t *nh) {
     nh->ref_count++;
 }
 
+static void
+fib_nh_gc_free_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size) {
+
+    (void)ev_dis;
+    (void)arg_size;
+
+    fib_nh_t *nh = (fib_nh_t *)arg;
+
+    free(nh->fwd_info);
+    XFREE(nh);
+}
+
+/* Schedule deferred free of a nexthop which is not used by any route anymore.
+    Forwarding threads may have picked it up just before it was removed. */
+static void
+fib_nh_schedule_gc(dp_ctx_t *dp_ctx, fib_nh_t *nh) {
+
+    timer_register_app_event(DP_TIMER(dp_ctx),
+                             fib_nh_gc_free_cbk,
+                             (void *)nh,
+                             sizeof(*nh),
+                             DP_TABLE_GC_DELAY_MS,
+                             0);
+}
+
+/* The caller must have removed nh from the route already */
 void 
-fib_nh_dereference(fib_t *fib, fib_nh_t *nh) {
+fib_nh_dereference(dp_ctx_t *dp_ctx, fib_t *fib, fib_nh_t *nh) {
     
     assert (nh->ref_count);
 
     nh->ref_count--;
     
-    /* If reference count reaches zero, free the nexthop */
+    /* If reference count reaches zero, free the nexthop after the grace period */
     if (nh->ref_count == 0) {
         assert (avltree_node_is_inuse(&fib->nhs, &nh->idx_glue));
         avltree_remove(&nh->idx_glue, &fib->nhs);
-        free( nh->fwd_info);
-        XFREE(nh);
+        /* Flows using this nexthop are now stale */
+        dp_flow_mgr_ipc_send_l3_nh_del(dp_ctx, nh->cnhidx);
+        fib_nh_schedule_gc(dp_ctx, nh);
     }
 }
 
@@ -198,17 +228,13 @@ fib_nh_t* fib_nh_lookup (fib_t *fib, fib_nh_t *nh_template) {
     return avltree_container_of (node, fib_nh_t, idx_glue);
 }
 
-fib_nh_t *fib_get_forwarding_nh(fib_t *fib, cmn_prefix_t *prefix) {
+fib_route_t *fib_lookup_route(fib_t *fib, cmn_prefix_t *prefix) {
     
     fib_route_t *route = NULL;
     
     /* Perform lookup based on AFI type */
     if (fib->afi == AF_LABEL) {
-        /* Hash keys are stored as shifted label words (see fib_route_add).
-           Lookup must use the same key representation, not the bare 20-bit value. */
-        uint32_t label_key = prefix->u.mpls_label;
-        route = (fib_route_t *)hashtable_search(fib->u.label_ht, &label_key);
-        if (!route) return NULL;
+        route = fib_label_table_lookup(fib->u.label_tbl, prefix->u.mpls_label);
     }
     else if (fib->afi == AF_IPV4 || fib->afi == AF_IPV6) {
         /* IP lookup - longest prefix match using mtrie */
@@ -229,7 +255,12 @@ fib_nh_t *fib_get_forwarding_nh(fib_t *fib, cmn_prefix_t *prefix) {
         /* Unsupported AFI */
         return NULL;
     }
-    
+
+    return route;
+}
+
+fib_nh_t *fib_route_get_forwarding_nh(fib_route_t *route) {
+
     /* ECMP load balancing: round-robin selection with index update */
     fib_nh_t *selected_nh = NULL;
     
@@ -239,8 +270,9 @@ fib_nh_t *fib_get_forwarding_nh(fib_t *fib, cmn_prefix_t *prefix) {
     
     /* Search from start_idx to end of array */
     for (int i = start_idx; i < FIB_MAX_ECMP_NH; i++) {
-        if (route->nhs[i]) {
-            selected_nh = route->nhs[i];
+        /* Read the slot once, dp_ev_dis may clear it at any time */
+        selected_nh = __atomic_load_n(&route->nhs[i], __ATOMIC_ACQUIRE);
+        if (selected_nh) {
             route->nh_index = i;  /* Update for next call */
             selected_nh->hit_count++;  /* Increment hit counter */
             return selected_nh;
@@ -249,8 +281,9 @@ fib_nh_t *fib_get_forwarding_nh(fib_t *fib, cmn_prefix_t *prefix) {
     
     /* Wrap around: search from beginning to start_idx */
     for (int i = 0; i < start_idx; i++) {
-        if (route->nhs[i]) {
-            selected_nh = route->nhs[i];
+        /* Read the slot once, dp_ev_dis may clear it at any time */
+        selected_nh = __atomic_load_n(&route->nhs[i], __ATOMIC_ACQUIRE);
+        if (selected_nh) {
             route->nh_index = i;  /* Update for next call */
             selected_nh->hit_count++;  /* Increment hit counter */
             return selected_nh;
@@ -259,4 +292,11 @@ fib_nh_t *fib_get_forwarding_nh(fib_t *fib, cmn_prefix_t *prefix) {
     
     /* No valid nexthop found */
     return NULL;
+}
+
+fib_nh_t *fib_get_forwarding_nh(fib_t *fib, cmn_prefix_t *prefix) {
+
+    fib_route_t *route = fib_lookup_route(fib, prefix);
+
+    return route ? fib_route_get_forwarding_nh(route) : NULL;
 }

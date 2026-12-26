@@ -22,6 +22,8 @@
 #include "../../dp-program/dp-prog-struct.h"
 #include "../../Layer2/l2fwd/ipv4-l2fwd.h"
 #include "../../dp_const.h"
+#include "../../Vrfs/dp_vrf.h"
+#include "../../flows/flow_mgr.h"
 #include "../../../libs/libtimer/WheelTimer.h"
 
 extern bool
@@ -62,7 +64,13 @@ AC_SendPacketOut(
     tag_pkt_with_vlan_id(mbuf, vlan_id);
 
     /* Send the pkt out of underlying physical interface */
-    dp_send_pkt_out(dp_ctx, ac->underlying_intf, mbuf, 0);
+    dp_intf_t *underlying_intf = DP_INTF_PTR_LOAD(ac->underlying_intf);
+    if (!underlying_intf) {
+        /* The AC is being deleted */
+        ac->xmit_pkt_dropped++;
+        return -1;
+    }
+    dp_send_pkt_out(dp_ctx, underlying_intf, mbuf, 0);
 
     return 0;
 }
@@ -83,7 +91,10 @@ BD_FloodPacketOut(
 
     /* Can be NULL, Or ingress Attachment Ckt Or Overlay Tunnel*/
     dp_intf_t *exempt_ac = pkt_mbuf_get_ingress_intf(dp_ctx, mbuf);
-    if (exempt_ac && exempt_ac->ac_intf) exempt_ac = exempt_ac->ac_intf;
+    if (exempt_ac) {
+        dp_intf_t *exempt_ac2 = DP_INTF_PTR_LOAD(exempt_ac->ac_intf);
+        if (exempt_ac2) exempt_ac = exempt_ac2;
+    }
 
     assert(pkt_mbuf_verify_pkt(mbuf, ETHERNET_HEADER));
 
@@ -110,7 +121,7 @@ BD_FloodPacketOut(
 
     for (int i = 0; i < MAX_BD_MEMBER_PORTS; i++)
     {
-        ac = bd_intf->mports[i];
+        ac = DP_INTF_PTR_LOAD(bd_intf->mports[i]);
 
         if (!ac || ac == exempt_ac) continue;
 
@@ -156,8 +167,10 @@ bd_ac_create (dp_ctx_t *dp_ctx, uint32_t ifindex ) {
     /* Look up the underlying physical interface */
     ac->underlying_intf = dp_ctx->intf_table[ifindex];
     assert (ac->underlying_intf);
-    ac->underlying_intf->ac_intf = ac;
+    dp_flow_mgr_delete_intf_flows (dp_ctx, ac->underlying_intf);
     ac->dp_ctx = dp_ctx;
+    /* Last, the AC is visible to the packet threads from now on */
+    DP_INTF_PTR_STORE(ac->underlying_intf->ac_intf, ac);
     return ac;
 }
 
@@ -169,12 +182,12 @@ bd_add_ac (dp_intf_t *bd_intf, dp_intf_t *ac) {
     assert(ac->bd_intf == NULL);
     for (i = 0; i < MAX_BD_MEMBER_PORTS; i++) {
         if (bd_intf->mports[i] == NULL) {
-            bd_intf->mports[i] = ac;
+            DP_INTF_PTR_STORE(bd_intf->mports[i], ac);
             break;
         }
     }
     assert (i < MAX_BD_MEMBER_PORTS);
-    ac->bd_intf = bd_intf;
+    DP_INTF_PTR_STORE(ac->bd_intf, bd_intf);
 }
 
 bool 
@@ -217,6 +230,20 @@ bd_schedule_ac_delete (dp_ctx_t *dp_ctx, dp_intf_t *ac)
                              0);
 }
 
+/* Remove the ARP entries learned on the AC. All VRFs are looked up, the BD may have
+ * been moved to another VRF since the entries were learned. */
+static void
+bd_ac_purge_arp_entries (dp_ctx_t *dp_ctx, dp_intf_t *ac)
+{
+    for (int i = 0; i < DP_MAX_VRF; i++) {
+
+        dp_vrf_t *vrf = dp_ctx->dp_vrf_table[i];
+
+        if (vrf && vrf->arp_table)
+            arp_entry_delete_by_interface(dp_ctx, vrf->arp_table, ac);
+    }
+}
+
 void 
 bd_del_ac (dp_intf_t *bd_intf, uint32_t ac_ifindex) {
 
@@ -235,12 +262,18 @@ bd_del_ac (dp_intf_t *bd_intf, uint32_t ac_ifindex) {
     dp_intf_t *ac = bd_intf->mports[i];
 
     /* Break the link between BD and AC*/
-    bd_intf->mports[i] = NULL;
-    ac->bd_intf = NULL;
+    DP_INTF_PTR_STORE(bd_intf->mports[i], NULL);
+    DP_INTF_PTR_STORE(ac->bd_intf, NULL);
 
     /* Break the link between AC and underlying physical interface */
-    ac->underlying_intf->ac_intf = NULL;
-    ac->underlying_intf = NULL;
+    dp_flow_mgr_delete_intf_flows (bd_intf->dp_ctx, ac->underlying_intf);
+    DP_INTF_PTR_STORE(ac->underlying_intf->ac_intf, NULL);
+    DP_INTF_PTR_STORE(ac->underlying_intf, NULL);
+
+    /* Now, not when the AC is freed : a thread which has read an entry just before may
+     * still use entry->oif. No entry can be learned on this AC anymore, the ARP jobs
+     * which are still queued find the AC through ac_intf. */
+    bd_ac_purge_arp_entries(bd_intf->dp_ctx, ac);
 
     bd_schedule_ac_delete(bd_intf->dp_ctx, ac);
 }
@@ -248,6 +281,8 @@ bd_del_ac (dp_intf_t *bd_intf, uint32_t ac_ifindex) {
 void 
 bd_ac_configure_8021q_tag (dp_intf_t *ac, uint16_t tag) {
     
+    /* Flows of an AC are owned by the underlying interface */
+    dp_flow_mgr_delete_intf_flows (ac->dp_ctx, ac->underlying_intf);
     ac->encap_8021q_tag = tag;
 }
 
@@ -298,7 +333,7 @@ BD_SendPacketOut(
 
     bd_switch_forward_frame (
             dp_ctx, 
-            bd_intf->mac_table,
+            __atomic_load_n(&bd_intf->mac_table, __ATOMIC_ACQUIRE),
             bd_intf,
             recv_intf,
             mbuf);
@@ -311,14 +346,14 @@ static bool
 bd_process_arp_with_arp_supp_cache
     (dp_ctx_t *dp_ctx,
      struct rte_mbuf *mbuf,
-     dp_intf_t *ac)
+     dp_intf_t *ac,
+     dp_intf_t *bd_intf)
 {
     pkt_size_t pkt_size;
     ethernet_hdr_t *eth_hdr;
     arp_hdr_t *arp_in;
     uint32_t target_ip;
     mac_addr_t *reply_mac;
-    dp_intf_t *bd_intf;
     char ip_str[IPV4_ADDR_LEN_STR];
     struct rte_mbuf *reply_mbuf;
     ethernet_hdr_t *eth_reply;
@@ -334,8 +369,7 @@ bd_process_arp_with_arp_supp_cache
     if (ntohs(arp_in->op_code) != ARP_BROAD_REQ)
         return false;
 
-    bd_intf = ac->bd_intf;
-    if (!bd_intf || !bd_intf->arp_sup_cache_db)
+    if (!bd_intf->arp_sup_cache_db)
         return false;
 
     /* ARP request target IP — look up suppression cache for its MAC. */
@@ -428,6 +462,22 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
         return ;
     }
 
+    /* Read once and used for the whole packet. dp_ev_dis may remove the AC from its BD,
+     * or replace the MAC table of the BD, at any time. */
+    dp_intf_t *bd_intf = DP_INTF_PTR_LOAD(ac->bd_intf);
+
+    if (!bd_intf) {
+
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
+            "Error : pkt %s dropped, AC %s is not a BD member anymore\n",
+            pkt_mbuf_str(mbuf), ac->if_name);
+
+        ac->recvd_pkt_dropped++;
+        return ;
+    }
+
+    mac_table_t *mac_table = __atomic_load_n(&bd_intf->mac_table, __ATOMIC_ACQUIRE);
+
     /* Fetch Src and Dst MAC addresses */
     vlan_ethernet_hdr_t *vlan_eth_hdr = (vlan_ethernet_hdr_t *)eth_hdr;
 
@@ -447,14 +497,14 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
 
     /* If this is ARP Broadcast request, intercept it and see if we can reply to it*/
     mac_table_entry_t *existing = mac_table_lookup(
-                                    ac->bd_intf->mac_table,
+                                    mac_table,
                                     DEFAULT_VLAN_ID,
                                     (uint8_t *)src_mac.mac);
 
-    if (bd_process_arp_with_arp_supp_cache (dp_ctx, mbuf, ac)) {
+    if (bd_process_arp_with_arp_supp_cache (dp_ctx, mbuf, ac, bd_intf)) {
 
         if (!mac_table_entry_skip_mac_learning(existing, ac->port_id))
-            bd_perform_mac_learning(dp_ctx, ac->bd_intf, &src_mac, ac, learn_ip);
+            bd_perform_mac_learning(dp_ctx, bd_intf, &src_mac, ac, learn_ip);
 
         return;
     }
@@ -462,7 +512,7 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
     if (!existing || 
          !mac_table_entry_skip_mac_learning(existing, ac->port_id) ) {
 
-        bd_perform_mac_learning(dp_ctx, ac->bd_intf, &src_mac, ac, learn_ip);
+        bd_perform_mac_learning(dp_ctx, bd_intf, &src_mac, ac, learn_ip);
     }
     else {
         mac_table_entry_touch(existing);
@@ -471,8 +521,8 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
     /* Forward the pkt in bridge domain */
     bd_switch_forward_frame (
             dp_ctx, 
-            ac->bd_intf->mac_table,
-            ac->bd_intf,
+            mac_table,
+            bd_intf,
             ac,
             mbuf);        
 }
@@ -499,16 +549,18 @@ bd_mac_table_replay_local_macs(dp_intf_t *bd_intf) {
      */
     while (rte_hash_iterate(mac_table->hash, &key, &data, &next) >= 0) {
         mac_table_entry_t *entry = (mac_table_entry_t *)data;
+        const mac_oif_list_t *list;
         uint16_t i;
         bool has_local_ac = false;
 
         if (!entry || mac_table_entry_is_broadcast(entry))
             continue;
 
-        for (i = 0; i < entry->oif_count; i++) {
-            mac_fwd_object_t *fwd = entry->oifs[i];
+        list = mac_table_entry_get_oifs(entry);
+        for (i = 0; list && i < list->count; i++) {
+            mac_fwd_object_t *fwd = list->oifs[i];
 
-            if (!fwd || fwd->fwd_type != L2_FWD_PORT)
+            if (fwd->fwd_type != L2_FWD_PORT)
                 continue;
             if (!(fwd->flags & MAC_DATA_PLANE))
                 continue;

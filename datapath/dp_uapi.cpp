@@ -31,10 +31,13 @@
 /* Control plane files, to be removed */
 #include "Layer2/switching/mac_table.h"
 #include "Layer2/arp/arp.h"
+#include "Layer2/bridge-domain/arp_sup_cache.h"
 
 #include "../dpcp_cmn.h"
 
 #include <rte_lcore.h>
+
+extern int cprintf(const char *format, ...);
                   
 void 
 dp_uapi_link_connect (dp_ctx_t *dp_ctx1, uint32_t ifindex1, 
@@ -172,7 +175,7 @@ dp_post_mac_learn_job(dp_ctx_t *dp_ctx,
     m->table_vlan_id = vlan_id;
     m->bd_ifindex = 0;
     m->flags         = MAC_DATA_PLANE;
-    vlan_intf = dp_look_up_interface_by_vlan_id(dp_ctx->dp_vlan_intf_ht, vlan_id);
+    vlan_intf = dp_look_up_interface_by_vlan_id(dp_ctx, vlan_id);
     vlan_bd_ifindex = vlan_intf ? vlan_intf->port_id : 0;
     mac_fwd_object_spec_from_ifindex(&m->fwd, oif_ifindex, src_ip, vlan_bd_ifindex);
 
@@ -212,8 +215,7 @@ void
 dp_post_arp_resolve_job(dp_ctx_t *dp_ctx,
                         dp_vrf_t *vrf,
                         uint32_t oif_ifindex,
-                        uint32_t target_ip,
-                        struct rte_mbuf *mbuf)
+                        uint32_t target_ip)
 {
     dp_msg_t *dp_msg = cp2dp_msg_alloc();
     dp_msg->component_type = ARP_TABLE;
@@ -226,7 +228,6 @@ dp_post_arp_resolve_job(dp_ctx_t *dp_ctx,
     a->vrf_id      = vrf->vrf_id;
     a->ip_addr     = target_ip;
     a->oif_ifindex = oif_ifindex;
-    a->mbuf_ptr    = (uintptr_t)mbuf;   /* caller already ref-incremented */
 
     task_create_new_job(EV_DP(dp_ctx), (void *)dp_msg,
                         cp2dp_task_handler,
@@ -237,7 +238,7 @@ dp_post_arp_resolve_job(dp_ctx_t *dp_ctx,
 void
 dp_post_arp_update_from_pkt_job(dp_ctx_t *dp_ctx,
                                 dp_vrf_t *vrf,
-                                uint32_t iif_ifindex,
+                                dp_intf_t *iif,
                                 uint32_t sender_ip,
                                 uint8_t *sender_mac)
 {
@@ -251,7 +252,8 @@ dp_post_arp_update_from_pkt_job(dp_ctx_t *dp_ctx,
     a->op          = ARP_MSG_UPDATE_FROM_PKT;
     a->vrf_id      = vrf->vrf_id;
     a->ip_addr     = sender_ip;
-    a->oif_ifindex = iif_ifindex;
+    a->oif_ifindex = iif->port_id;
+    a->iif_is_ac   = iif->if_type == DP_INTF_TYPE_AC;
     memcpy(a->src_mac, sender_mac, 6);
 
     task_create_new_job(EV_DP(dp_ctx), (void *)dp_msg,
@@ -263,21 +265,23 @@ dp_post_arp_update_from_pkt_job(dp_ctx_t *dp_ctx,
 /* -------------------------------------------------------------------------
  * CLI/management display helpers.
  *
- * Displaying is a read-only operation: rte_hash with RW_CONCURRENCY_LF
- * allows lock-free concurrent readers, so these can be called directly from
- * the CLI thread without routing through dp_ev_dis.
+ * The show commands are registered with CLI_F_DATA_PLANE, hence their handlers
+ * already run on dp_ev_dis and print directly. Nothing is freed or modified while
+ * dp_ev_dis is printing.
  * ---------------------------------------------------------------------- */
 
 void
 dp_show_mac_table_sync(dp_ctx_t *dp_ctx, uint16_t vlan_id)
 {
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
     show_mac_table(dp_ctx, dp_ctx->mac_table, vlan_id);
 }
 
 void
-dp_show_arp_table_sync(dp_ctx_t *dp_ctx, void *arp_table)
+dp_show_arp_table_sync(dp_ctx_t *dp_ctx, const char *vrf_name)
 {
-    show_arp_table((arp_table_t *)arp_table);
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+    show_arp_table(dp_vrf_get_arp_cache(dp_ctx, (char *)vrf_name));
 }
 
 typedef struct arp_cli_resolve_job_data_ {

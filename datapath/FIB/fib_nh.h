@@ -24,6 +24,7 @@
 typedef struct fib_ fib_t;
 typedef struct fib_nh_ fib_nh_t;
 typedef struct dp_intf_ dp_intf_t;
+typedef struct dp_ctx_ dp_ctx_t;
 
 #pragma pack(push, 8)
 
@@ -77,10 +78,15 @@ typedef struct fib_nh_ {
 #pragma pack(pop)
 
 void fib_nh_reference (fib_nh_t *nh);
-void fib_nh_dereference (fib_t *fib, fib_nh_t *nh);
+void fib_nh_dereference (dp_ctx_t *dp_ctx, fib_t *fib, fib_nh_t *nh);
 fib_nh_t* fib_nh_create (fib_t *fib, fib_nh_t *nh_template);
 void fib_register_nh(fib_t *fib, fib_nh_t *nh);
 fib_nh_t* fib_nh_lookup (fib_t *fib, fib_nh_t *nh_template);
 fib_nh_t *fib_get_forwarding_nh(fib_t *fib, cmn_prefix_t *route);
+/* Route used to forward to this destination. Unlike fib_get_forwarding_nh(), it does not
+    select a nexthop, so the ECMP round-robin index is not advanced */
+struct fib_route_ *fib_lookup_route(fib_t *fib, cmn_prefix_t *prefix);
+/* Select the next ECMP nexthop of the route, round-robin */
+fib_nh_t *fib_route_get_forwarding_nh(struct fib_route_ *route);
 
 #endif /* __FIB_NH__ */

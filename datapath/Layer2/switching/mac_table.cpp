@@ -8,8 +8,10 @@
  * Memory safety after deletion:
  *   After rte_hash_del_key() the entry pointer is no longer reachable by new
  *   lookups, but a reader that fetched the pointer just before deletion may
- *   still be dereferencing it.  We schedule a GC timer (DP_TABLE_GC_DELAY_MS)
- *   on dp_ev_dis to free the memory; by then all in-flight readers are done.
+ *   still be dereferencing it.  dp_ev_dis frees the memory DP_TABLE_GC_DELAY_MS
+ *   later, see dp_defer_free.h; by then all in-flight readers are done.
+ *   The hash slot of the key is recycled after the same delay, see dp_hash_gc.h.
+ *   The nexthop list of a live entry is replaced, never modified: see mac_oif_list_t.
  */
 
 #include <memory.h>
@@ -34,6 +36,7 @@
 #include "../MacNexthop/L2FwdObject.h"
 #include "../../../dpcp_cmn.h"
 #include "../../dp_const.h"
+#include "../../flows/flow_mgr.h"
 
 extern int cprintf(const char *format, ...);
 
@@ -48,7 +51,7 @@ static uint32_t mac_table_hash_seq;
 
 /* -------------------------------------------------------------------------
  * GC callback: deferred free of a deleted entry.
- * Runs on dp_ev_dis (posted via wheel-timer) DP_TABLE_GC_DELAY_MS after
+ * Runs on dp_ev_dis (see dp_defer_free.h) DP_TABLE_GC_DELAY_MS after
  * the entry was removed from the hash.
  * ---------------------------------------------------------------------- */
 static void
@@ -64,12 +67,7 @@ mac_entry_gc_free_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size)
 static void
 mac_entry_schedule_gc(dp_ctx_t *dp_ctx, mac_table_entry_t *entry)
 {
-    timer_register_app_event(DP_TIMER(dp_ctx),
-                             mac_entry_gc_free_cbk,
-                             (void *)entry,
-                             sizeof(*entry),
-                             DP_TABLE_GC_DELAY_MS,
-                             0);
+    dp_defer_free(dp_ctx, mac_entry_gc_free_cbk, (void *)entry);
 }
 
 /* -------------------------------------------------------------------------
@@ -80,7 +78,7 @@ void
 init_mac_table(mac_table_t **mac_table, const char *ctx_name,
                const char *suffix)
 {
-    *mac_table = (mac_table_t *)XCALLOC2(0, 1, mac_table_t);
+    mac_table_t *new_table = (mac_table_t *)XCALLOC2(0, 1, mac_table_t);
 
     /* DPDK rte_hash names are process-global.  Global L2 MAC table uses
      * mac_<ctx>; per-BD tables use mac_<ctx>_<suffix> (e.g. bd10). */
@@ -108,18 +106,23 @@ init_mac_table(mac_table_t **mac_table, const char *ctx_name,
      * ourselves via the deferred-GC timer. */
     params.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF;
 
-    (*mac_table)->hash = rte_hash_create(&params);
-    if (!(*mac_table)->hash) {
+    new_table->hash = rte_hash_create(&params);
+    if (!new_table->hash) {
         cprintf("Error: mac_table rte_hash_create failed: %s\n",
                 rte_strerror(rte_errno));
     }
-    (*mac_table)->entry_count = 0;
+    new_table->entry_count = 0;
+    dp_hash_gc_init(&new_table->gc);
+
+    /* Last, the BD interface may already be visible to the packet threads */
+    __atomic_store_n(mac_table, new_table, __ATOMIC_RELEASE);
 }
 
 void
 destroy_mac_table(dp_ctx_t *dp_ctx, mac_table_t *mac_table)
 {
     if (!mac_table) return;
+    dp_hash_gc_destroy(&mac_table->gc);
     if (!mac_table->hash) { XFREE(mac_table); return; }
     /* Free all remaining entries immediately (teardown context). */
     uint32_t next = 0;
@@ -141,7 +144,7 @@ destroy_mac_table(dp_ctx_t *dp_ctx, mac_table_t *mac_table)
 mac_table_entry_t *
 mac_table_lookup(mac_table_t *mac_table, uint16_t vlan, uint8_t *mac)
 {
-    if (!mac_table->hash) return NULL;
+    if (!mac_table || !mac_table->hash) return NULL;
     mac_table_key_t key = { .vlan_id = vlan };
     memcpy(key.mac, mac, 6);
     void *data = NULL;
@@ -151,13 +154,12 @@ mac_table_lookup(mac_table_t *mac_table, uint16_t vlan, uint8_t *mac)
 
 /* -------------------------------------------------------------------------
  * Per-entry MAC timers removed.  Expiry is handled by the single periodic
- * GC scan timer registered in dp_table_gc.c (DP_TABLE_SCAN_INTERVAL_SECS).
+ * aging scan timer registered in dp_table_gc.c (DP_MAC_AGING_SECS).
  * ---------------------------------------------------------------------- */
 
 /* Forward declaration — defined in the write-path section below. */
 static void mac_entry_remove(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
                               mac_table_entry_t *entry, mac_table_key_t *key);
-static bool mac_table_entry_grow_oifs(mac_table_entry_t *mac_entry);
 
 /* GC delete — called from the periodic GC scan on dp_ev_dis.
  * Removes the entry from the hash and schedules deferred memory free. */
@@ -175,10 +177,46 @@ mac_table_gc_delete_entry(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
  * Write path — all callers must be on dp_ev_dis
  * ---------------------------------------------------------------------- */
 
+/* A list holds one reference on each of its forwarding objects */
+static mac_oif_list_t *
+mac_oif_list_alloc(uint16_t capacity)
+{
+    mac_oif_list_t *list = (mac_oif_list_t *)XCALLOC_BUFF(0,
+        sizeof(mac_oif_list_t) + capacity * sizeof(mac_fwd_object_t *));
+
+    assert(list);
+    return list;
+}
+
+/* Only while the list is being built, the caller has allocated enough room */
+static void
+mac_oif_list_append(mac_oif_list_t *list, mac_fwd_object_t *fwd_obj)
+{
+    mac_fwd_object_reference(fwd_obj);
+    list->oifs[list->count++] = fwd_obj;
+}
+
+static void
+mac_oif_list_dereference_all(dp_ctx_t *dp_ctx, mac_oif_list_t *list)
+{
+    for (uint16_t i = 0; i < list->count; i++)
+        mac_fwd_object_dereference(dp_ctx, list->oifs[i]);
+}
+
+static void
+mac_oif_list_gc_free_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size)
+{
+    (void)ev_dis;
+    (void)arg_size;
+
+    XFREE(arg);
+}
+
 /* Recompute entry->flags from remaining oifs (set if any oif has the class). */
 static void
 mac_table_entry_refresh_flags(mac_table_entry_t *entry)
 {
+    const mac_oif_list_t *list;
     uint16_t i;
     uint16_t flags = 0;
     bool was_static;
@@ -188,11 +226,9 @@ mac_table_entry_refresh_flags(mac_table_entry_t *entry)
 
     was_static = (entry->flags & MAC_STATIC) != 0;
 
-    for (i = 0; i < entry->oif_count; i++) {
-        if (!entry->oifs[i])
-            continue;
-        flags |= (entry->oifs[i]->flags & MAC_ORIGIN_FLAGS);
-    }
+    list = entry->oif_list;
+    for (i = 0; list && i < list->count; i++)
+        flags |= (list->oifs[i]->flags & MAC_ORIGIN_FLAGS);
 
     entry->flags = flags;
 
@@ -207,6 +243,7 @@ mac_table_entry_refresh_flags(mac_table_entry_t *entry)
 static void
 mac_table_entry_refresh_lcl_ifindex(mac_table_entry_t *entry)
 {
+    const mac_oif_list_t *list;
     uint16_t i;
     uint32_t lcl_ifindex = 0;
 
@@ -219,53 +256,18 @@ mac_table_entry_refresh_lcl_ifindex(mac_table_entry_t *entry)
         return;
     }
 
-    for (i = 0; i < entry->oif_count; i++) {
-        mac_fwd_object_t *fwd_obj = entry->oifs[i];
+    list = entry->oif_list;
+    for (i = 0; list && i < list->count; i++) {
+        mac_fwd_object_t *fwd_obj = list->oifs[i];
 
-        if (!fwd_obj || fwd_obj->fwd_type != L2_FWD_PORT)
+        if (fwd_obj->fwd_type != L2_FWD_PORT)
             continue;
 
         lcl_ifindex = fwd_obj->u.dp_intf;
         break;
     }
 
-    entry->lcl_ifindex = lcl_ifindex;
-}
-
-void
-mac_table_entry_detach_conflicting_local_port(
-        dp_ctx_t *dp_ctx,
-        mac_table_entry_t *entry,
-        uint32_t keep_ifindex,
-        bool protect_static)
-{
-    uint16_t i;
-
-    if (!entry || !dp_ctx)
-        return;
-
-    for (i = 0; i < entry->oif_count; ) {
-        mac_fwd_object_t *fwdobj = entry->oifs[i];
-
-        if (!fwdobj ||
-            fwdobj->fwd_type != L2_FWD_PORT ||
-            fwdobj->u.dp_intf == keep_ifindex ||
-            (protect_static && (fwdobj->flags & MAC_STATIC))) {
-            i++;
-            continue;
-        }
-
-        tracer(dp_ctx->dptr, DL2SW,
-               "MAC Table Entry [%u %02x:%02x:%02x:%02x:%02x:%02x]: "
-               "MAC move — detach local port if%u, keep if%u\n",
-               entry->vlan_id,
-               entry->mac.mac[0], entry->mac.mac[1],
-               entry->mac.mac[2], entry->mac.mac[3],
-               entry->mac.mac[4], entry->mac.mac[5],
-               fwdobj->u.dp_intf, keep_ifindex);
-
-        mac_table_entry_detach_fwd(dp_ctx, entry, fwdobj);
-    }
+    __atomic_store_n(&entry->lcl_ifindex, lcl_ifindex, __ATOMIC_RELAXED);
 }
 
 void
@@ -275,7 +277,8 @@ mac_table_entry_add(dp_ctx_t *dp_ctx,
                     uint16_t vlan_id,
                     uint16_t flags,
                     mac_fwd_object_t *fwd_tmpl,
-                    uint32_t ip_addr)
+                    uint32_t ip_addr,
+                    bool replace_dp_learned)
 {
     ASSERT_ON_DP_EV_DIS(dp_ctx);
 
@@ -286,7 +289,7 @@ mac_table_entry_add(dp_ctx_t *dp_ctx,
     mac_table_entry_t *existing = mac_table_lookup(mac_table, vlan_id, mac_addr);
 
     if (existing) {
-        if (mac_table_entry_attach_fwd(dp_ctx, existing, fwd_tmpl)) {
+        if (mac_table_entry_attach_fwd(dp_ctx, existing, fwd_tmpl, replace_dp_learned)) {
             tracer(dp_ctx->dptr, DL2SW,
                    "MAC Table Entry [%u %02x:%02x:%02x:%02x:%02x:%02x]: fwd obj added\n",
                    vlan_id,
@@ -306,15 +309,23 @@ mac_table_entry_add(dp_ctx_t *dp_ctx,
     entry->flags = 0;
     entry->lcl_ifindex = 0;
     entry->ip_addr = (flags & MAC_DATA_PLANE) ? ip_addr : 0;
-    entry->oifs = NULL;
-    entry->oif_count = 0;
-    entry->oif_cap = 0;
+    entry->oif_list = NULL;
     entry->nh_index = 0;
-    mac_table_entry_attach_fwd(dp_ctx, entry, fwd_tmpl);
+    mac_table_entry_attach_fwd(dp_ctx, entry, fwd_tmpl, false);
 
     mac_table_key_t key = { .vlan_id = vlan_id };
     memcpy(key.mac, mac_addr, 6);
-    assert (!rte_hash_add_key_data(mac_table->hash, &key, entry));
+    if (dp_hash_gc_add_key_data(mac_table->hash, &mac_table->gc, &key, entry) < 0) {
+        /* Table full : too many MACs, or too many deleted within the grace period */
+        tracer(dp_ctx->dptr, DL2SW | DERR,
+               "MAC Table Entry [%u %02x:%02x:%02x:%02x:%02x:%02x] not added, table is full\n",
+               vlan_id,
+               mac_addr[0], mac_addr[1], mac_addr[2],
+               mac_addr[3], mac_addr[4], mac_addr[5]);
+        mac_table_entry_clear_oifs(dp_ctx, entry);
+        XFREE(entry);
+        return;
+    }
     mac_table->entry_count++;
 
     tracer(dp_ctx->dptr, DL2SW,
@@ -334,9 +345,10 @@ mac_entry_remove(dp_ctx_t *dp_ctx,
     ASSERT_ON_DP_EV_DIS(dp_ctx);
     if (!mac_table->hash) return;
 
-    if (rte_hash_del_key(mac_table->hash, key) >= 0) {
+    if (dp_hash_gc_del_key(mac_table->hash, &mac_table->gc, key, NULL) >= 0) {
         if (mac_table->entry_count > 0)
             mac_table->entry_count--;
+        dp_flow_mgr_revalidate_l2_flows(dp_ctx, entry->mac.mac);
         mac_entry_schedule_gc(dp_ctx, entry);
     }
 }
@@ -356,10 +368,15 @@ mac_table_entry_delete(dp_ctx_t *dp_ctx,
     mac_fwd_object_t *fwd_obj =
         dp_ctx_lookup_mac_fwd_object(
             dp_ctx->l2_fwd_obj_tree[fwd_tmpl->fwd_type], fwd_tmpl);
-    if (fwd_obj)
+    const mac_oif_list_t *list = entry->oif_list;
+    bool is_last = list && list->count == 1 && list->oifs[0] == fwd_obj;
+
+    /* The last nexthop goes away with the entry. Frames to this MAC are flooded from
+     * then on, they are not dropped on an entry without nexthops. */
+    if (fwd_obj && !is_last)
         mac_table_entry_detach_fwd(dp_ctx, entry, fwd_obj);
 
-    if (!mac_table_entry_has_oifs(entry)) {
+    if (is_last || !mac_table_entry_has_oifs(entry)) {
         mac_table_key_t key = { .vlan_id = vlan_id };
         memcpy(key.mac, mac_addr, 6);
 
@@ -408,17 +425,10 @@ mac_table_entry_clone_static(const mac_table_entry_t *src)
     dst->ip_addr = src->ip_addr;
     memcpy(dst->mac.mac, src->mac.mac, sizeof(dst->mac.mac));
 
-    for (i = 0; i < src->oif_count; i++) {
-        if (!src->oifs[i])
-            continue;
-
-        if (dst->oif_count >= dst->oif_cap &&
-            !mac_table_entry_grow_oifs(dst)) {
-            break;
-        }
-
-        mac_fwd_object_reference(src->oifs[i]);
-        dst->oifs[dst->oif_count++] = src->oifs[i];
+    if (src->oif_list) {
+        dst->oif_list = mac_oif_list_alloc(src->oif_list->count);
+        for (i = 0; i < src->oif_list->count; i++)
+            mac_oif_list_append(dst->oif_list, src->oif_list->oifs[i]);
     }
 
     mac_table_entry_refresh_flags(dst);
@@ -449,7 +459,7 @@ mac_table_schedule_gc(dp_ctx_t *dp_ctx, mac_table_t *mac_table)
                              0);
 }
 
-void
+bool
 dp_bd_mac_notify_cp(dp_ctx_t *dp_ctx,
                     uint32_t bd_ifindex,
                     const uint8_t *mac_addr,
@@ -461,15 +471,15 @@ dp_bd_mac_notify_cp(dp_ctx_t *dp_ctx,
     bd_lmac_data_t *lmac_data;
 
     if (!dp_ctx || !mac_addr || bd_ifindex >= DP_MAX_INTF)
-        return;
+        return true;
 
     bd_intf = dp_ctx->intf_table[bd_ifindex];
     if (!bd_intf)
-        return;
+        return true;
 
     lmac_q = bd_intf->lmac_queue;
     if (!lmac_q)
-        return;
+        return true;
 
     lmac_data = (bd_lmac_data_t *)XCALLOC2(0, 1, bd_lmac_data_t);
     lmac_data->ac_ifindex = 0;
@@ -486,7 +496,15 @@ dp_bd_mac_notify_cp(dp_ctx_t *dp_ctx,
             add ? "added" : "deleted",
             ip_addr);
 
-    dp_pkt_q_enqueue(dp_ctx, lmac_q, (char *)lmac_data, sizeof(*lmac_data));
+    if (!dp_pkt_q_enqueue(dp_ctx, lmac_q, (char *)lmac_data, sizeof(*lmac_data))) {
+        tracer (dp_ctx->dptr, DL2SW | DERR,
+                "BD %s : CP not notified of a MAC %s, its queue is full\n",
+                bd_intf->if_name, add ? "learn" : "unlearn");
+        XFREE(lmac_data);
+        return false;
+    }
+
+    return true;
 }
 
 mac_table_t *
@@ -531,7 +549,7 @@ mac_table_clear_retain_static(dp_ctx_t *dp_ctx,
         entry_key.vlan_id = dst->vlan_id;
         memcpy(entry_key.mac, dst->mac.mac, sizeof(entry_key.mac));
 
-        assert(rte_hash_add_key_data(new_table->hash, &entry_key, dst) >= 0);
+        assert(dp_hash_gc_add_key_data(new_table->hash, &new_table->gc, &entry_key, dst) >= 0);
         new_table->entry_count++;
     }
 
@@ -572,37 +590,27 @@ mac_table_delete_all_dynamic(dp_ctx_t *dp_ctx, mac_table_t *mac_table)
 mac_fwd_object_t *
 mac_table_get_forwarding_nh(mac_table_entry_t *entry)
 {
-    uint16_t i;
-    uint16_t start_idx;
-    mac_fwd_object_t *fwd_obj;
+    const mac_oif_list_t *list;
+    uint16_t cur;
 
-    if (!entry || !entry->oif_count)
+    if (!entry || mac_table_entry_is_broadcast(entry))
         return NULL;
 
-    if (mac_table_entry_is_broadcast(entry))
+    list = mac_table_entry_get_oifs(entry);
+    if (!list || !list->count)
         return NULL;
 
-    if (entry->oif_count == 1)
-        return entry->oifs[0];
+    if (list->count == 1)
+        return list->oifs[0];
 
-    start_idx = (uint16_t)((entry->nh_index + 1) % entry->oif_count);
-
-    for (i = 0; i < entry->oif_count; i++) {
-        uint16_t cur = (start_idx + i) % entry->oif_count;
-
-        fwd_obj = entry->oifs[cur];
-        if (!fwd_obj)
-            continue;
-
-        entry->nh_index = (uint8_t)cur;
-        return fwd_obj;
-    }
-
-    return NULL;
+    /* Threads may race here, some packets then use the same nexthop */
+    cur = (uint16_t)((__atomic_load_n(&entry->nh_index, __ATOMIC_RELAXED) + 1) % list->count);
+    __atomic_store_n(&entry->nh_index, (uint8_t)cur, __ATOMIC_RELAXED);
+    return list->oifs[cur];
 }
 
 /* -------------------------------------------------------------------------
- * Show — iterate rte_hash (safe on dp_ev_dis while writers are serialised)
+ * Show — iterate rte_hash, on dp_ev_dis: nothing changes meanwhile
  * ---------------------------------------------------------------------- */
 
 
@@ -763,11 +771,10 @@ mac_table_entry_print_oifs(dp_ctx_t *dp_ctx, mac_table_entry_t *entry,
     byte uptime_str[HRS_MIN_SEC_FMT_TIME_LEN];
     bool first = true;
 
-    for (uint16_t i = 0; i < entry->oif_count; i++) {
-        mac_fwd_object_t *fwd_obj = entry->oifs[i];
+    const mac_oif_list_t *list = entry->oif_list;
 
-        if (!fwd_obj)
-            continue;
+    for (uint16_t i = 0; list && i < list->count; i++) {
+        mac_fwd_object_t *fwd_obj = list->oifs[i];
 
         if (mac_table_fmt_one_oif(dp_ctx, fwd_obj, dest, sizeof(dest)) <= 0)
             continue;
@@ -818,6 +825,8 @@ mac_table_entry_print_oifs(dp_ctx_t *dp_ctx, mac_table_entry_t *entry,
 void
 show_mac_table(dp_ctx_t *dp_ctx, mac_table_t *mac_table, uint16_t vlan_id)
 {
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+
     if (!mac_table || !mac_table->hash) return;
 
     int count = 0;
@@ -868,68 +877,121 @@ show_mac_table(dp_ctx_t *dp_ctx, mac_table_t *mac_table, uint16_t vlan_id)
  * OIF list — interned mac_fwd_object_t pointers per MAC entry
  * ---------------------------------------------------------------------- */
 
-static bool
-mac_table_entry_grow_oifs(mac_table_entry_t *mac_entry)
+/* Replace the nexthops of the entry, readers see either the old list or the new one.
+ * The entry takes over new_list, NULL or empty if there are no nexthops anymore. */
+static void
+mac_table_entry_publish_oifs(dp_ctx_t *dp_ctx,
+                             mac_table_entry_t *mac_entry,
+                             mac_oif_list_t *new_list)
 {
-    uint16_t new_cap = mac_entry->oif_cap ? mac_entry->oif_cap * 2 : 4;
-    mac_fwd_object_t **oifs = (mac_fwd_object_t **)realloc(
-        mac_entry->oifs, new_cap * sizeof(mac_fwd_object_t *));
-    if (!oifs)
-        return false;
-    mac_entry->oifs = oifs;
-    mac_entry->oif_cap = new_cap;
-    return true;
+    mac_oif_list_t *old_list = mac_entry->oif_list;
+
+    __atomic_store_n(&mac_entry->oif_list, new_list, __ATOMIC_RELEASE);
+    mac_table_entry_refresh_flags(mac_entry);
+    mac_table_entry_refresh_lcl_ifindex(mac_entry);
+
+    if (!old_list)
+        return;
+
+    /* Objects which are not used anymore are freed after the same delay as the list */
+    mac_oif_list_dereference_all(dp_ctx, old_list);
+    dp_defer_free(dp_ctx, mac_oif_list_gc_free_cbk, (void *)old_list);
 }
 
+/* Is this nexthop superseded by the one being attached ? */
+static bool
+mac_table_oif_is_replaced(const mac_fwd_object_t *oif,
+                          const mac_fwd_object_t *fwd_tmpl,
+                          bool replace_dp_learned)
+{
+    if (replace_dp_learned && (oif->flags & MAC_DATA_PLANE))
+        return true;
+
+    /* MAC move : the MAC has been learned on another local port */
+    return fwd_tmpl->fwd_type == L2_FWD_PORT &&
+           (fwd_tmpl->flags & MAC_DATA_PLANE) &&
+           oif->fwd_type == L2_FWD_PORT &&
+           oif->u.dp_intf != fwd_tmpl->u.dp_intf &&
+           !(oif->flags & MAC_STATIC);
+}
+
+/* Returns true if the nexthop was not present yet */
 bool
 mac_table_entry_attach_fwd(dp_ctx_t *dp_ctx,
                            mac_table_entry_t *mac_entry,
-                           mac_fwd_object_t *fwd_tmpl)
+                           mac_fwd_object_t *fwd_tmpl,
+                           bool replace_dp_learned)
 {
     mac_fwd_object_t *fwd_obj;
+    mac_oif_list_t *old_list;
+    mac_oif_list_t *new_list;
+    uint16_t old_count;
+    uint16_t n_replaced = 0;
+    bool found = false;
     uint16_t i;
 
     if (!mac_entry || !fwd_tmpl || fwd_tmpl->fwd_type >= L2_FWD_MAX)
         return false;
 
-    if (fwd_tmpl->fwd_type == L2_FWD_PORT &&
-        (fwd_tmpl->flags & MAC_DATA_PLANE)) {
-        mac_table_entry_detach_conflicting_local_port(
-                dp_ctx, mac_entry, fwd_tmpl->u.dp_intf, true);
-    }
-
     fwd_obj = dp_l2fwd_object_acquire(dp_ctx, fwd_tmpl);
     if (!fwd_obj)
         return false;
 
-    /* Reject duplicate forwarding objects for the same MAC (ECMP uses
-     * distinct MacFwdObjects; identical nh/label-stack must not repeat). */
-    for (i = 0; i < mac_entry->oif_count; i++) {
-        if (!mac_fwd_object_equal(mac_entry->oifs[i], fwd_obj))
+    old_list = mac_entry->oif_list;
+    old_count = old_list ? old_list->count : 0;
+    new_list = mac_oif_list_alloc(old_count + 1);
+
+    for (i = 0; i < old_count; i++) {
+        mac_fwd_object_t *oif = old_list->oifs[i];
+
+        if (mac_table_oif_is_replaced(oif, fwd_tmpl, replace_dp_learned)) {
+
+            if (oif->fwd_type == L2_FWD_PORT) {
+                tracer(dp_ctx->dptr, DL2SW,
+                       "MAC Table Entry [%u %02x:%02x:%02x:%02x:%02x:%02x]: "
+                       "detach local port if%u\n",
+                       mac_entry->vlan_id,
+                       mac_entry->mac.mac[0], mac_entry->mac.mac[1],
+                       mac_entry->mac.mac[2], mac_entry->mac.mac[3],
+                       mac_entry->mac.mac[4], mac_entry->mac.mac[5],
+                       oif->u.dp_intf);
+            }
+            n_replaced++;
             continue;
+        }
 
-        if (fwd_tmpl->flags)
-            mac_entry->oifs[i]->flags = fwd_tmpl->flags;
-
-        mac_fwd_object_dereference(dp_ctx, fwd_obj);
-        mac_table_entry_refresh_flags(mac_entry);
-        mac_table_entry_refresh_lcl_ifindex(mac_entry);
-        return false;
+        /* Objects are interned. ECMP uses distinct objects, the same one must
+         * not be there twice. */
+        if (oif == fwd_obj)
+            found = true;
+        mac_oif_list_append(new_list, oif);
     }
+
+    if (!found)
+        mac_oif_list_append(new_list, fwd_obj);
 
     if (fwd_tmpl->flags)
         fwd_obj->flags = fwd_tmpl->flags;
 
-    if (mac_entry->oif_count >= mac_entry->oif_cap &&
-        !mac_table_entry_grow_oifs(mac_entry)) {
-        mac_fwd_object_dereference(dp_ctx, fwd_obj);
-        return false;
+    if (found && !n_replaced) {
+        /* Same nexthops as before */
+        mac_oif_list_dereference_all(dp_ctx, new_list);
+        XFREE(new_list);
+        mac_table_entry_refresh_flags(mac_entry);
+        mac_table_entry_refresh_lcl_ifindex(mac_entry);
+    }
+    else {
+        mac_table_entry_publish_oifs(dp_ctx, mac_entry, new_list);
     }
 
-    mac_entry->oifs[mac_entry->oif_count++] = fwd_obj;
-    mac_table_entry_refresh_flags(mac_entry);
-    mac_table_entry_refresh_lcl_ifindex(mac_entry);
-    return true;
+    /* The list has its own reference */
+    mac_fwd_object_dereference(dp_ctx, fwd_obj);
+
+    /* Flows to this MAC may have been using a nexthop which is gone */
+    if (n_replaced)
+        dp_flow_mgr_revalidate_l2_flows(dp_ctx, mac_entry->mac.mac);
+
+    return !found;
 }
 
 bool
@@ -937,44 +999,50 @@ mac_table_entry_detach_fwd(dp_ctx_t *dp_ctx,
                            mac_table_entry_t *mac_entry,
                            mac_fwd_object_t *fwd_obj)
 {
+    mac_oif_list_t *old_list;
+    mac_oif_list_t *new_list = NULL;
     uint16_t i;
 
-    if (!mac_entry || !fwd_obj)
+    if (!mac_entry || !fwd_obj || !mac_entry->oif_list)
         return false;
 
-    for (i = 0; i < mac_entry->oif_count; i++) {
-        uint16_t last;
+    old_list = mac_entry->oif_list;
 
-        if (mac_entry->oifs[i] != fwd_obj)
-            continue;
-
-        last = mac_entry->oif_count - 1;
-        mac_entry->oifs[i] = mac_entry->oifs[last];
-        mac_entry->oifs[last] = NULL;
-        mac_entry->oif_count--;
-        if (mac_entry->nh_index >= mac_entry->oif_count)
-            mac_entry->nh_index = 0;
-
-        mac_table_entry_refresh_flags(mac_entry);
-        mac_table_entry_refresh_lcl_ifindex(mac_entry);
-        mac_fwd_object_dereference(dp_ctx, fwd_obj);
-        return true;
+    for (i = 0; i < old_list->count; i++) {
+        if (old_list->oifs[i] == fwd_obj)
+            break;
     }
 
-    return false;
+    if (i == old_list->count)
+        return false;
+
+    if (old_list->count > 1) {
+        new_list = mac_oif_list_alloc(old_list->count - 1);
+        for (i = 0; i < old_list->count; i++) {
+            if (old_list->oifs[i] != fwd_obj)
+                mac_oif_list_append(new_list, old_list->oifs[i]);
+        }
+    }
+
+    mac_table_entry_publish_oifs(dp_ctx, mac_entry, new_list);
+    /* Flows to this MAC may have been using fwd_obj */
+    dp_flow_mgr_revalidate_l2_flows(dp_ctx, mac_entry->mac.mac);
+    return true;
 }
 
 mac_fwd_object_t *
 mac_table_entry_find_fwd(mac_table_entry_t *mac_entry,
                          mac_fwd_object_t *fwd_obj)
 {
+    const mac_oif_list_t *list;
     uint16_t i;
 
     if (!mac_entry || !fwd_obj) return NULL;
 
-    for (i = 0; i < mac_entry->oif_count; i++) {
-        if (mac_fwd_object_equal(mac_entry->oifs[i], fwd_obj))
-            return mac_entry->oifs[i];
+    list = mac_entry->oif_list;
+    for (i = 0; list && i < list->count; i++) {
+        if (mac_fwd_object_equal(list->oifs[i], fwd_obj))
+            return list->oifs[i];
     }
 
     return NULL;
@@ -983,22 +1051,15 @@ mac_table_entry_find_fwd(mac_table_entry_t *mac_entry,
 bool
 mac_table_entry_has_oifs(mac_table_entry_t *mac_entry)
 {
-    if (!mac_entry) return false;
-    return mac_entry->oif_count > 0;
+    return mac_entry && mac_entry->oif_list && mac_entry->oif_list->count > 0;
 }
 
 void
 mac_table_entry_clear_oifs(dp_ctx_t *dp_ctx, mac_table_entry_t *mac_entry)
 {
-    if (!mac_entry) return;
+    if (!mac_entry || !mac_entry->oif_list) return;
 
-    while (mac_entry->oif_count)
-        mac_table_entry_detach_fwd(dp_ctx, mac_entry,
-                                   mac_entry->oifs[mac_entry->oif_count - 1]);
-
-    if (mac_entry->oifs) {
-        XFREE(mac_entry->oifs);
-        mac_entry->oifs = NULL;
-        mac_entry->oif_cap = 0;
-    }
+    mac_oif_list_dereference_all(dp_ctx, mac_entry->oif_list);
+    XFREE(mac_entry->oif_list);
+    mac_entry->oif_list = NULL;
 }

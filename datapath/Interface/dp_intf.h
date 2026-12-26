@@ -34,6 +34,13 @@ typedef struct mac_table_ mac_table_t;
 typedef struct pkt_q_ pkt_q_t;
 typedef struct lflow_db_ lflow_db_t;
 
+/* For the links between interfaces (ac_intf, bd_intf, underlying_intf, mports ...).
+ * dp_ev_dis may change or clear them at any time, so packet threads must load a link
+ * once, check the result, and use only that. The interface itself stays valid, it is
+ * freed DP_INTF_DELETE_GRACE_MS after it has been unlinked. */
+#define DP_INTF_PTR_LOAD(link)          __atomic_load_n(&(link), __ATOMIC_ACQUIRE)
+#define DP_INTF_PTR_STORE(link, intf)   __atomic_store_n(&(link), intf, __ATOMIC_RELEASE)
+
 #pragma pack(push, 8)
 
 #define DP_INTF_COMMON_FIELDS   \
@@ -115,9 +122,12 @@ typedef struct dp_intf_ {
         queue, and ARP Suppression Cache */
     mac_table_t *mac_table;
     pkt_q_t *lmac_queue;
-    struct rte_hash *arp_sup_cache_db;
+    struct arp_sup_cache_ *arp_sup_cache_db;
 
-    lflow_db_t *lflow_db;
+    /* Flows of the pkts received on this interface. L2 flows exist on L2 ports,
+        L3 flows on L3 interfaces (routed port, SVI, BD) */
+    struct rte_hash *l2_flow_db;
+    struct rte_hash *l3_flow_db;
 
     /* Logging */
     log_t log_info;

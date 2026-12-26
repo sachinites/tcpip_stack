@@ -2,9 +2,8 @@
  * arp.c — ARP table backed by DPDK rte_hash + single-writer dp_ev_dis.
  *
  * All functions that mutate the table assert they run on dp_ev_dis.
- * Packet-path entry points (process_arp_reply_msg, process_arp_broadcast_request)
- * update the ARP table synchronously from the datapath.
- * create_update_arp_sane_entry still posts async jobs to dp_ev_dis.
+ * Packet threads only read it : they learn from the ARP packets received with
+ * arp_learn_from_arp_pkt(), which posts a job to dp_ev_dis.
  */
 
 #include <stdio.h>
@@ -58,43 +57,10 @@ static bool
 arp_table_entry_add_nolock(dp_ctx_t *dp_ctx,
                            dp_vrf_t *vrf,
                            arp_table_t *arp_table,
-                           arp_entry_t *arp_entry,
-                           glthread_t **arp_pending_list);
+                           arp_entry_t *arp_entry);
 
 static void
 arp_entry_schedule_delete(dp_ctx_t *dp_ctx, arp_entry_t *arp_entry);
-
-/* -------------------------------------------------------------------------
- * Pending entry helpers
- * ---------------------------------------------------------------------- */
-
-static void
-delete_arp_pending_entry(arp_pending_entry_t *arp_pending_entry)
-{
-    remove_glthread(&arp_pending_entry->arp_pending_entry_glue);
-    pkt_mbuf_dereference(arp_pending_entry->mbuf);
-    XFREE(arp_pending_entry);
-}
-
-void
-add_arp_pending_entry(dp_ctx_t *dp_ctx,
-                      arp_entry_t *arp_entry,
-                      arp_processing_fn cb,
-                      struct rte_mbuf *mbuf)
-{
-    if (!mbuf) return;
-    arp_pending_entry_t *pe =
-        (arp_pending_entry_t *)XCALLOC2(0, 1, arp_pending_entry_t);
-    init_glthread(&pe->arp_pending_entry_glue);
-    pe->cb   = cb;
-    pe->mbuf = mbuf;
-    pkt_mbuf_ref_inc(mbuf);
-    glthread_add_next(&arp_entry->arp_pending_list, &pe->arp_pending_entry_glue);
-
-    char ip_str[IPV4_ADDR_LEN_STR];
-    ip_ntop(arp_entry->ip_addr, ip_str);
-    pkt_tracer(mbuf, dp_ctx->dptr, DARP_DET, "ARP-entry %s: pending entry added\n", ip_str);
-}
 
 /* -------------------------------------------------------------------------
  * ARP broadcast request (send an ARP probe on the wire)
@@ -307,11 +273,15 @@ dp_arp_reply_prefers_anycast_gw(dp_intf_t *local_oif,
 static dp_intf_t *
 send_arp_reply_local_oif(dp_intf_t *oif)
 {
-    if (oif->bd_intf) {
-        return oif->bd_intf;
+    /* Read once, dp_ev_dis may change them at any time */
+    dp_intf_t *bd_intf = DP_INTF_PTR_LOAD(oif->bd_intf);
+    dp_intf_t *vlan_intf = DP_INTF_PTR_LOAD(oif->vlan_intf);
+
+    if (bd_intf) {
+        return bd_intf;
     }
-    if (oif->vlan_intf) {
-        return oif->vlan_intf;
+    if (vlan_intf) {
+        return vlan_intf;
     }
     return oif;
 }
@@ -433,7 +403,7 @@ send_arp_reply_msg(dp_ctx_t *dp_ctx,
 }
 
 /* -------------------------------------------------------------------------
- * Packet-path entry points — update ARP table synchronously in datapath.
+ * Packet-path entry points — the ARP table is updated by a job on dp_ev_dis.
  * ---------------------------------------------------------------------- */
 
 void
@@ -452,7 +422,7 @@ process_arp_reply_msg(dp_ctx_t *dp_ctx,
             "VRF:%s: Recvd ARP Reply on %s — updating ARP table\n",
             vrf->vrf_name, iif->if_name);            
 
-        arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table, arp, iif);
+        arp_learn_from_arp_pkt(dp_ctx, vrf, arp, iif);
     }
     else {
         pkt_tracer(mbuf, dp_ctx->dptr, DERR,
@@ -480,8 +450,8 @@ process_arp_broadcast_request(dp_ctx_t *dp_ctx,
            ip_ntop(htonl(arp->dst_ip), ip_str),
            iif->if_name);
 
-    /* Update ARP table from sender's info synchronously. */
-    arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table, arp, iif);
+    /* Learn the sender */
+    arp_learn_from_arp_pkt(dp_ctx, vrf, arp, iif);
 
     /* Send reply immediately if this request targets our interface IP.
      * This does not touch the ARP table, so it is safe from any thread. */
@@ -496,14 +466,15 @@ void
 init_arp_table(arp_table_t **arp_table, const char *ctx_name, const char *vrf_name)
 {
     *arp_table = (arp_table_t *)XCALLOC2(0, 1, arp_table_t);
+    dp_hash_gc_init(&(*arp_table)->gc);
 
-    /* Build a deterministic, process-unique name from ctx+vrf.
-     * RTE_HASH_NAMESIZE = 32; "arp_" = 4 chars, leaving 27 for names + '_'.
-     * If vrf_name is NULL/empty fall back to DEF_VRF_NAME ("0") so the hash
-     * name stays consistent with the lookup key used by dp_vrf_get_arp_cache. */
+    /* rte_hash names are process-global, hence the sequence number : a VRF can be
+     * created again while the table of the deleted one is not freed yet. */
+    static uint32_t seq;
     const char *vname = (vrf_name && vrf_name[0]) ? vrf_name : DEF_VRF_NAME;
     char hash_name[RTE_HASH_NAMESIZE];
-    snprintf(hash_name, sizeof(hash_name), "arp_%.13s_%.13s", ctx_name, vname);
+    snprintf(hash_name, sizeof(hash_name), "arp_%u_%.8s_%.7s",
+             __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED), ctx_name, vname);
 
     struct rte_hash_parameters params = {};
     params.name       = hash_name;
@@ -532,8 +503,8 @@ arp_entry_gc_free_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size)
 }
 
 /*
- * Remove an entry from the hash, drain pending packets, and schedule
- * deferred free.  Called from the periodic GC scan on dp_ev_dis.
+ * Remove an entry from the hash and schedule deferred free.
+ * Called from the periodic GC scan on dp_ev_dis.
  */
 void
 arp_entry_schedule_delete(dp_ctx_t *dp_ctx, arp_entry_t *arp_entry)
@@ -545,15 +516,7 @@ arp_entry_schedule_delete(dp_ctx_t *dp_ctx, arp_entry_t *arp_entry)
 
     /* Remove from hash; readers may still hold the pointer until GC fires. */
     if (arp_table->hash)
-        rte_hash_del_key(arp_table->hash, &key);
-
-    /* Drop all pending packets that were waiting for this ARP resolution. */
-    glthread_t *curr;
-    arp_pending_entry_t *pe;
-    ITERATE_GLTHREAD_BEGIN(&arp_entry->arp_pending_list, curr) {
-        pe = arp_pending_entry_glue_to_arp_pending_entry(curr);
-        delete_arp_pending_entry(pe);
-    } ITERATE_GLTHREAD_END(&arp_entry->arp_pending_list, curr);
+        dp_hash_gc_del_key(arp_table->hash, &arp_table->gc, &key, NULL);
 
     /* Schedule deferred free. */
     timer_register_app_event(DP_TIMER(dp_ctx),
@@ -567,21 +530,16 @@ arp_entry_schedule_delete(dp_ctx_t *dp_ctx, arp_entry_t *arp_entry)
 void
 clear_arp_table(dp_ctx_t *dp_ctx, arp_table_t *arp_table)
 {
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+
     if (!arp_table->hash) return;
 
-    /* Collect all entries, drain pending lists, schedule deferred free. */
+    /* Schedule deferred free of all entries. */
     uint32_t next = 0;
     const void *key;
     void *data;
     while (rte_hash_iterate(arp_table->hash, &key, &data, &next) >= 0) {
         arp_entry_t *entry = (arp_entry_t *)data;
-
-        glthread_t *curr;
-        arp_pending_entry_t *pe;
-        ITERATE_GLTHREAD_BEGIN(&entry->arp_pending_list, curr) {
-            pe = arp_pending_entry_glue_to_arp_pending_entry(curr);
-            delete_arp_pending_entry(pe);
-        } ITERATE_GLTHREAD_END(&entry->arp_pending_list, curr);
 
         /* Schedule deferred free: readers get DP_TABLE_GC_DELAY_MS window. */
         timer_register_app_event(DP_TIMER(dp_ctx),
@@ -593,7 +551,7 @@ clear_arp_table(dp_ctx_t *dp_ctx, arp_table_t *arp_table)
     }
 
     /* After reset, no new lookups will find any entry. */
-    rte_hash_reset(arp_table->hash);
+    dp_hash_gc_reset(arp_table->hash, &arp_table->gc);
 }
 
 /* -------------------------------------------------------------------------
@@ -656,20 +614,18 @@ arp_entry_delete_by_interface(dp_ctx_t *dp_ctx,
         arp_entry_schedule_delete(dp_ctx, to_del[i]);
 }
 
+/* Returns true if the table took ownership of 'arp_entry'. On false, the caller
+ * must free it. */
 static bool
 arp_table_entry_add_nolock(dp_ctx_t *dp_ctx,
                            dp_vrf_t *vrf,
                            arp_table_t *arp_table,
-                           arp_entry_t *arp_entry,
-                           glthread_t **arp_pending_list)
+                           arp_entry_t *arp_entry)
 {
     char ip_str[IPV4_ADDR_LEN_STR];
     ip_ntop(arp_entry->ip_addr, ip_str);
     tracer(dp_ctx->dptr, DARP, "VRF:%s: ARP-entry %s: add called\n",
            vrf->vrf_name, ip_str);
-
-    if (arp_pending_list)
-        assert(*arp_pending_list == NULL);
 
     if (!arp_table->hash) return false;
 
@@ -683,8 +639,14 @@ arp_table_entry_add_nolock(dp_ctx_t *dp_ctx,
          * the moment they were learned; sane (pending) entries keep 0 so an
          * unresolved entry that never completes is reclaimed promptly. */
         arp_entry->last_used = arp_entry->is_sane ? 0 : time(NULL);
-        init_glthread(&arp_entry->arp_pending_list);
-        rte_hash_add_key_data(arp_table->hash, &key, arp_entry);
+        if (dp_hash_gc_add_key_data(arp_table->hash, &arp_table->gc,
+                                    &key, arp_entry) < 0) {
+            /* Too many entries, or too many deleted within the grace period */
+            tracer(dp_ctx->dptr, DARP | DERR,
+                   "VRF:%s: ARP-entry %s not added, table is full\n",
+                   vrf->vrf_name, ip_str);
+            return false;
+        }
         tracer(dp_ctx->dptr, DARP, "VRF:%s: ARP-entry %s added\n",
                vrf->vrf_name, ip_str);
         return true;
@@ -704,8 +666,14 @@ arp_table_entry_add_nolock(dp_ctx_t *dp_ctx,
         /* Replace pointer in hash; GC old entry. */
         arp_entry->arp_table = arp_table;
         arp_entry->last_used = arp_entry->is_sane ? 0 : time(NULL);
-        init_glthread(&arp_entry->arp_pending_list);
-        rte_hash_add_key_data(arp_table->hash, &key, arp_entry);
+        if (dp_hash_gc_add_key_data(arp_table->hash, &arp_table->gc,
+                                    &key, arp_entry) < 0) {
+            /* 'old' is still in the table, it must not be freed */
+            tracer(dp_ctx->dptr, DARP | DERR,
+                   "VRF:%s: ARP-entry %s not replaced, hash update failed\n",
+                   vrf->vrf_name, ip_str);
+            return false;
+        }
         timer_register_app_event(DP_TIMER(dp_ctx), arp_entry_gc_free_cbk,
                                  (void *)old, sizeof(*old), DP_TABLE_GC_DELAY_MS, 0);
         tracer(dp_ctx->dptr, DARP, "VRF:%s: ARP-entry %s replaced\n",
@@ -713,28 +681,21 @@ arp_table_entry_add_nolock(dp_ctx_t *dp_ctx,
         return true;
     }
 
-    /* Case 3: both sane — merge new pending list into old. */
+    /* Case 3: both sane — nothing to do. */
     if (arp_entry_sane(old) && arp_entry_sane(arp_entry)) {
-        if (!IS_GLTHREAD_LIST_EMPTY(&arp_entry->arp_pending_list))
-            glthread_add_next(&old->arp_pending_list,
-                              arp_entry->arp_pending_list.right);
-        if (arp_pending_list)
-            *arp_pending_list = &old->arp_pending_list;
         return false;
     }
 
     /* Case 4: existing is sane, new is full — update fields in-place.
      * Safe in non-DPDK mode (single-thread on dp_ev_dis).
      * In DPDK mode this is a benign race on bool is_sane / MAC bytes:
-     * readers seeing stale is_sane=true will simply re-queue the packet. */
+     * readers seeing stale is_sane=true will simply drop the packet. */
     if (arp_entry_sane(old) && !arp_entry_sane(arp_entry)) {
         memcpy(old->mac_addr.mac, arp_entry->mac_addr.mac, sizeof(mac_addr_t));
         old->oif     = arp_entry->oif;
         old->proto   = arp_entry->proto;
         old->last_used = time(NULL);   /* just resolved → start aging now */
         old->is_sane = false;          /* mark resolved — visible to readers */
-        if (arp_pending_list)
-            *arp_pending_list = &old->arp_pending_list;
         /* No timer_reschedule here: the timer will check last_used when it
          * fires and reschedule itself only if the data path has used the entry. */
         tracer(dp_ctx->dptr, DARP, "VRF:%s: ARP-entry %s resolved in-place\n",
@@ -752,32 +713,41 @@ bool
 arp_table_entry_add(dp_ctx_t *dp_ctx,
                     dp_vrf_t *vrf,
                     arp_table_t *arp_table,
-                    arp_entry_t *arp_entry,
-                    glthread_t **arp_pending_list)
+                    arp_entry_t *arp_entry)
 {
     ASSERT_ON_DP_EV_DIS(dp_ctx);
-    return arp_table_entry_add_nolock(dp_ctx, vrf, arp_table,
-                                      arp_entry, arp_pending_list);
+    return arp_table_entry_add_nolock(dp_ctx, vrf, arp_table, arp_entry);
+}
+
+/* -------------------------------------------------------------------------
+ * Learn the sender of a received ARP packet. Callable from any thread : the
+ * table is only read here, dp_ev_dis updates it.
+ * ---------------------------------------------------------------------- */
+void
+arp_learn_from_arp_pkt(dp_ctx_t *dp_ctx,
+                       dp_vrf_t *vrf,
+                       arp_hdr_t *arp_hdr,
+                       dp_intf_t *iif)
+{
+    if (!vrf || !iif) return;
+
+    /* arp_hdr->src_ip is in on-wire (network) byte order. */
+    uint32_t src_ip = ntohl(arp_hdr->src_ip);
+    arp_entry_t *entry = arp_table_lookup(vrf->arp_table, src_ip);
+
+    /* Already known, do not load dp_ev_dis with a job which changes nothing */
+    if (entry && !arp_entry_sane(entry) &&
+        entry->proto == ETH_TYPE_ARP && entry->oif == iif &&
+        mac_address_compare(entry->mac_addr.mac, arp_hdr->src_mac.mac))
+        return;
+
+    dp_post_arp_update_from_pkt_job(dp_ctx, vrf, iif, src_ip, arp_hdr->src_mac.mac);
 }
 
 /* -------------------------------------------------------------------------
  * ARP table update from received ARP packet (reply / overheard request).
  * Runs on dp_ev_dis only (posted from packet threads).
  * ---------------------------------------------------------------------- */
-
-static void
-pending_arp_processing_callback_function(dp_ctx_t *dp_ctx,
-                                         dp_intf_t *oif,
-                                         arp_entry_t *arp_entry,
-                                         arp_pending_entry_t *pe)
-{
-    pkt_size_t pkt_size;
-    ethernet_hdr_t *eth = (ethernet_hdr_t *)pkt_mbuf_get_pkt(pe->mbuf, &pkt_size);
-    memcpy(eth->dst_mac.mac, arp_entry->mac_addr.mac, MAC_ADDR_SIZE);
-    memcpy(eth->src_mac.mac, oif->mac_add.mac, MAC_ADDR_SIZE);
-    SET_COMMON_ETH_FCS(eth, pkt_size - GET_ETH_HDR_SIZE_EXCL_PAYLOAD(eth), 0);
-    dp_send_pkt_out(dp_ctx, oif, pe->mbuf, 0);
-}
 
 void
 arp_table_update_from_arp_pkt(dp_ctx_t *dp_ctx,
@@ -786,7 +756,7 @@ arp_table_update_from_arp_pkt(dp_ctx_t *dp_ctx,
                                 arp_hdr_t *arp_hdr,
                                 dp_intf_t *iif)
 {
-    //ASSERT_ON_DP_EV_DIS(dp_ctx);
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
 
     if (!iif) return;
 
@@ -804,23 +774,7 @@ arp_table_update_from_arp_pkt(dp_ctx_t *dp_ctx,
     new_entry->is_sane = false;
     new_entry->proto   = ETH_TYPE_ARP;
 
-    glthread_t *arp_pending_list = NULL;
-    bool rc = arp_table_entry_add_nolock(dp_ctx, vrf, arp_table,
-                                         new_entry, &arp_pending_list);
-
-    if (arp_pending_list) {
-        glthread_t *curr;
-        arp_pending_entry_t *pe;
-        ITERATE_GLTHREAD_BEGIN(arp_pending_list, curr) {
-            pe = arp_pending_entry_glue_to_arp_pending_entry(curr);
-            remove_glthread(&pe->arp_pending_entry_glue);
-            pe->cb(dp_ctx, iif, new_entry, pe);
-            delete_arp_pending_entry(pe);
-        } ITERATE_GLTHREAD_END(arp_pending_list, curr);
-
-        assert(IS_GLTHREAD_LIST_EMPTY(arp_pending_list));
-        (arp_pending_list_to_arp_entry(arp_pending_list))->is_sane = false;
-    }
+    bool rc = arp_table_entry_add_nolock(dp_ctx, vrf, arp_table, new_entry);
 
     if (rc == false)
         XFREE(new_entry);
@@ -834,48 +788,26 @@ void
 create_update_arp_sane_entry(dp_ctx_t *dp_ctx,
                              dp_vrf_t *vrf,
                              arp_table_t *arp_table,
-                             uint32_t ip_addr,
-                             struct rte_mbuf *mbuf)
+                             uint32_t ip_addr)
 {
     ASSERT_ON_DP_EV_DIS(dp_ctx);
 
     arp_entry_t *entry = arp_table_lookup(arp_table, ip_addr);
 
-    if (entry) {
-        if (!arp_entry_sane(entry))
-        {
-            if (mbuf)
-            {
-                pkt_mbuf_dereference(mbuf); /* release the extra ref taken by the caller */
-            }
-            return;
-        }
-
-        /* Sane entry exists — append pending packet. */
-        add_arp_pending_entry(dp_ctx, entry,
-                              pending_arp_processing_callback_function, mbuf);
-
-        if (mbuf) {
-            pkt_mbuf_dereference(mbuf); /* release the extra ref taken by the caller */
-        }
-        return;
-    }
+    /* Already resolved, or resolution already in progress. */
+    if (entry) return;
 
     char ip_str[IPV4_ADDR_LEN_STR];
     ip_ntop(ip_addr, ip_str);
-    pkt_tracer(mbuf, dp_ctx->dptr, DARP, "VRF:%s: creating ARP sane entry for %s\n",
+    tracer(dp_ctx->dptr, DARP, "VRF:%s: creating ARP sane entry for %s\n",
            vrf->vrf_name, ip_str);
 
     entry = (arp_entry_t *)XCALLOC2(0, 1, arp_entry_t);
     entry->ip_addr  = ip_addr;
     entry->is_sane  = true;
     entry->proto    = ETH_TYPE_ARP;
-    init_glthread(&entry->arp_pending_list);
-    add_arp_pending_entry(dp_ctx, entry,
-                          pending_arp_processing_callback_function, mbuf);
-    
-    if (mbuf) pkt_mbuf_dereference(mbuf); /* release the extra ref taken by the caller */
-    assert(arp_table_entry_add_nolock(dp_ctx, vrf, arp_table, entry, 0));
+    if (!arp_table_entry_add_nolock(dp_ctx, vrf, arp_table, entry))
+        XFREE(entry);
 }
 
 /* -------------------------------------------------------------------------
@@ -894,8 +826,7 @@ arp_entry_add(dp_ctx_t *dp_ctx,
     memcpy(entry->mac_addr.mac, mac.mac, MAC_ADDR_SIZE);
     entry->proto = proto;
     entry->oif   = oif;
-    init_glthread(&entry->arp_pending_list);
-    if (!arp_table_entry_add(dp_ctx, vrf, vrf->arp_table, entry, 0)) {
+    if (!arp_table_entry_add(dp_ctx, vrf, vrf->arp_table, entry)) {
         XFREE(entry);
         return false;
     }

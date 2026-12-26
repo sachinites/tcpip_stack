@@ -16,6 +16,8 @@
 #include <rte_errno.h>
 
 #include "arp_sup_cache.h"
+#include "../../dp_ctx.h"
+#include "../../dp_uapi.h"
 #include "../../../libs/LinuxMemoryManager/uapi_mm.h"
 #include "../../../utils.h"
 #include "../../../CLIBuilder/libcli.h"
@@ -23,7 +25,7 @@
 #define ARP_SUP_HASH_ENTRIES  1024
 
 void
-arp_sup_cache_init(struct rte_hash **arp_sup_cache_db)
+arp_sup_cache_init(arp_sup_cache_t **arp_sup_cache_db)
 {
     static uint32_t seq;
     char hash_name[RTE_HASH_NAMESIZE];
@@ -44,15 +46,20 @@ arp_sup_cache_init(struct rte_hash **arp_sup_cache_db)
     /* Lock-free readers + single writer; no hugepage rte_ring required. */
     params.extra_flag         = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF;
 
-    *arp_sup_cache_db = rte_hash_create(&params);
-    if (!*arp_sup_cache_db) {
+    *arp_sup_cache_db = (arp_sup_cache_t *)XCALLOC2(0, 1, arp_sup_cache_t);
+    dp_hash_gc_init(&(*arp_sup_cache_db)->gc);
+    (*arp_sup_cache_db)->hash = rte_hash_create(&params);
+    if (!(*arp_sup_cache_db)->hash) {
         cprintf("Error: arp_sup_cache rte_hash_create failed: %s\n",
                 rte_strerror(rte_errno));
+        dp_arp_sup_cache_db_destroy(*arp_sup_cache_db);
+        *arp_sup_cache_db = NULL;
     }
 }
 
 bool
-arp_sup_cache_entry_insert(struct rte_hash *arp_sup_cache_db,
+arp_sup_cache_entry_insert(dp_ctx_t *dp_ctx,
+                           arp_sup_cache_t *arp_sup_cache_db,
                            uint32_t ip_addr,
                            mac_addr_t *mac_Addr)
 {
@@ -61,10 +68,12 @@ arp_sup_cache_entry_insert(struct rte_hash *arp_sup_cache_db,
     dp_arp_sup_cache_entry_t *entry;
     int rc;
 
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+
     if (!arp_sup_cache_db || !mac_Addr)
         return false;
 
-    if (rte_hash_lookup_data(arp_sup_cache_db, &key, &data) >= 0) {
+    if (rte_hash_lookup_data(arp_sup_cache_db->hash, &key, &data) >= 0) {
         entry = (dp_arp_sup_cache_entry_t *)data;
         memcpy(entry->mac_Addr.mac, mac_Addr->mac, MAC_ADDR_SIZE);
         return true;
@@ -77,7 +86,8 @@ arp_sup_cache_entry_insert(struct rte_hash *arp_sup_cache_db,
     entry->ip_addr = ip_addr;
     memcpy(entry->mac_Addr.mac, mac_Addr->mac, MAC_ADDR_SIZE);
 
-    rc = rte_hash_add_key_data(arp_sup_cache_db, &key, entry);
+    rc = dp_hash_gc_add_key_data(arp_sup_cache_db->hash, &arp_sup_cache_db->gc,
+                                 &key, entry);
     if (rc < 0) {
         XFREE(entry);
         return false;
@@ -86,29 +96,28 @@ arp_sup_cache_entry_insert(struct rte_hash *arp_sup_cache_db,
 }
 
 bool
-arp_sup_cache_entry_delete(struct rte_hash *arp_sup_cache_db,
+arp_sup_cache_entry_delete(dp_ctx_t *dp_ctx,
+                           arp_sup_cache_t *arp_sup_cache_db,
                            uint32_t ip_addr)
 {
     arp_sup_hash_key_t key = { ip_addr, 0 };
     void *data = NULL;
-    dp_arp_sup_cache_entry_t *entry;
+
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
 
     if (!arp_sup_cache_db)
         return false;
 
-    if (rte_hash_lookup_data(arp_sup_cache_db, &key, &data) < 0)
+    if (rte_hash_lookup_data(arp_sup_cache_db->hash, &key, &data) < 0)
         return false;
 
-    entry = (dp_arp_sup_cache_entry_t *)data;
-    if (rte_hash_del_key(arp_sup_cache_db, &key) < 0)
-        return false;
-
-    XFREE(entry);
-    return true;
+    /* The entry is freed after the grace period, together with its slot */
+    return dp_hash_gc_del_key(arp_sup_cache_db->hash, &arp_sup_cache_db->gc,
+                              &key, data) >= 0;
 }
 
 dp_arp_sup_cache_entry_t *
-arp_sup_cache_entry_lookup(struct rte_hash *arp_sup_cache_db,
+arp_sup_cache_entry_lookup(arp_sup_cache_t *arp_sup_cache_db,
                            uint32_t ip_addr)
 {
     arp_sup_hash_key_t key = { ip_addr, 0 };
@@ -117,14 +126,14 @@ arp_sup_cache_entry_lookup(struct rte_hash *arp_sup_cache_db,
     if (!arp_sup_cache_db)
         return NULL;
 
-    if (rte_hash_lookup_data(arp_sup_cache_db, &key, &data) < 0)
+    if (rte_hash_lookup_data(arp_sup_cache_db->hash, &key, &data) < 0)
         return NULL;
 
     return (dp_arp_sup_cache_entry_t *)data;
 }
 
 void
-dp_arp_sup_cache_db_destroy(struct rte_hash *arp_sup_cache_db)
+dp_arp_sup_cache_db_destroy(arp_sup_cache_t *arp_sup_cache_db)
 {
     uint32_t next = 0;
     const void *key;
@@ -133,16 +142,19 @@ dp_arp_sup_cache_db_destroy(struct rte_hash *arp_sup_cache_db)
     if (!arp_sup_cache_db)
         return;
 
-    while (rte_hash_iterate(arp_sup_cache_db, &key, &data, &next) >= 0) {
+    while (arp_sup_cache_db->hash &&
+           rte_hash_iterate(arp_sup_cache_db->hash, &key, &data, &next) >= 0) {
         XFREE(data);
     }
 
-    rte_hash_free(arp_sup_cache_db);
+    rte_hash_free(arp_sup_cache_db->hash);
+    dp_hash_gc_destroy(&arp_sup_cache_db->gc);
+    XFREE(arp_sup_cache_db);
 }
 
 
 void
-dp_arp_sup_cache_db_print(struct rte_hash *arp_sup_cache_db)
+dp_arp_sup_cache_db_print(arp_sup_cache_t *arp_sup_cache_db)
 {
     uint32_t next = 0;
     const void *key;
@@ -156,7 +168,7 @@ dp_arp_sup_cache_db_print(struct rte_hash *arp_sup_cache_db)
     cprintf("%-16s  %-17s  %s\n",
             "----------------", "-----------------", "----------");
 
-    while (rte_hash_iterate(arp_sup_cache_db, &key, &data, &next) >= 0) {
+    while (rte_hash_iterate(arp_sup_cache_db->hash, &key, &data, &next) >= 0) {
         dp_arp_sup_cache_entry_t *entry = (dp_arp_sup_cache_entry_t *)data;
         char ip_str[IPV4_ADDR_LEN_STR];
         char mac_str[18];

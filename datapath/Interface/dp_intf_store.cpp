@@ -12,13 +12,12 @@
 #include "../dp_ctx.h"
 #include "../Layer2/switching/mac_table.h"
 
-#include "../../libs/c-hashtable/hashtable.h"
-#include "../../libs/c-hashtable/hashtable_itr.h"
 #include "../../libs/LinuxMemoryManager/uapi_mm.h"
 
 #include "../classifier/pkt_classifier.h"
 #include "../dp_const.h"
 #include "../dp_uapi.h"
+#include "../flows/flow_mgr.h"
 #include "../Layer2/bridge-domain/arp_sup_cache.h"
 #include "../../libs/libtimer/WheelTimer.h"
 
@@ -28,26 +27,6 @@ extern void
 arp_entry_delete_by_interface(dp_ctx_t *dp_ctx,
                                arp_table_t *arp_table,
                                dp_intf_t *intf);
-
-/* Hash function for uint32_t keys (used by VLAN interface hashtable) */
-static inline uint32_t hash32(void *_x) {
-
-    uint32_t x = *(uint32_t *)_x;
-    x ^= x >> 16;
-    x *= 0x7feb352d;
-    x ^= x >> 15;
-    x *= 0x846ca68b;
-    x ^= x >> 16;
-    return x;
-}
-
-/* Equality function for uint32_t keys */
-static int 
-uint32_key_equal_function(void *key1, void *key2) {
-    uint32_t *x1 = (uint32_t *)key1;
-    uint32_t *x2 = (uint32_t *)key2;
-    return (*x1 == *x2);
-}
 
 void
 dp_insert_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf) {
@@ -136,6 +115,8 @@ dp_delete_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf) {
 
     dp_intf_de_init_logging (intf);
 
+    dp_flow_mgr_destroy_intf_flows (dp_ctx, intf);
+
     if (intf->vrf)
         arp_entry_delete_by_interface(dp_ctx, intf->vrf->arp_table, intf);
 
@@ -218,6 +199,8 @@ dp_vlan_bind_port (dp_intf_t *vlan_intf, dp_intf_t *intf, DP_IntfL2Mode l2_mode)
 
     assert (intf->switchport);
 
+    dp_flow_mgr_delete_intf_flows (intf->dp_ctx, intf);
+
     if (l2_mode == DP_LAN_ACCESS_MODE) {
 
         assert(!intf->vlan_intf);
@@ -261,6 +244,8 @@ dp_vlan_unbind_port (dp_intf_t *vlan_intf,
     int i;
 
     assert (intf->switchport);
+
+    dp_flow_mgr_delete_intf_flows (intf->dp_ctx, intf);
 
     /* In access mode, clear the vlan_intf pointer */
     if (l2_mode == DP_LAN_ACCESS_MODE) {
@@ -322,40 +307,29 @@ dp_is_vlan_member (bitmap_t *vlan_bitmap, uint16_t vlan_id) {
     return bitmap_at(vlan_bitmap, vlan_id);
 }
 
-void 
-dp_init_vlan_intf_hashtable (hashtable_t **ht) {
-
-    *ht = create_hashtable(32, hash32, uint32_key_equal_function);
-}
-
 dp_intf_t *
-dp_look_up_interface_by_vlan_id (hashtable_t *ht, uint16_t vlan_id) {
-    
-    uint32_t vlan_key = (uint32_t )vlan_id;
-    return (dp_intf_t *)hashtable_search(ht, (void *)&vlan_key);
+dp_look_up_interface_by_vlan_id (dp_ctx_t *dp_ctx, uint16_t vlan_id) {
+
+    if (vlan_id >= DP_MAX_VLAN_SUPORT) return NULL;
+    return __atomic_load_n(&dp_ctx->vlan_intf_table[vlan_id], __ATOMIC_ACQUIRE);
 }
 
 void
-dp_insert_vlan_interface (hashtable_t *ht, dp_intf_t *intf) {
+dp_insert_vlan_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf) {
 
     assert (intf->if_type == DP_INTF_TYPE_VLAN);
-
-    uint32_t *key = (uint32_t *)malloc(sizeof(uint32_t));
-    
-    *key = (uint32_t)intf->vlan_id;
-
-    if (!hashtable_insert(ht, (void *)key, (void *)intf)) {
-        /* Insert failed - free the key we allocated */
-        free(key);
-    }
-
+    assert (intf->vlan_id < DP_MAX_VLAN_SUPORT);
+    assert (!dp_ctx->vlan_intf_table[intf->vlan_id]);
+    __atomic_store_n(&dp_ctx->vlan_intf_table[intf->vlan_id], intf, __ATOMIC_RELEASE);
 }
 
 dp_intf_t *
-dp_remove_vlan_interface (hashtable_t *ht, uint16_t vlan_id) {
+dp_remove_vlan_interface (dp_ctx_t *dp_ctx, uint16_t vlan_id) {
 
-    uint32_t vlan_id_key = (uint32_t )vlan_id;
-    dp_intf_t *intf = (dp_intf_t *)hashtable_remove(ht, (void *)&vlan_id_key);
+    if (vlan_id >= DP_MAX_VLAN_SUPORT) return NULL;
+
+    dp_intf_t *intf = dp_ctx->vlan_intf_table[vlan_id];
+    __atomic_store_n(&dp_ctx->vlan_intf_table[vlan_id], (dp_intf_t *)NULL, __ATOMIC_RELEASE);
     return intf;
 }
 

@@ -133,7 +133,6 @@ vm_page_family_t vm_page_family_array[] =
     MM_REG_STRUCT2(arp_hdr_t),
     MM_REG_STRUCT2(ethernet_hdr_t),
     MM_REG_STRUCT2(arp_table_t),
-    MM_REG_STRUCT2(arp_pending_entry_t),
     MM_REG_STRUCT2(arp_entry_t),
     MM_REG_STRUCT2(dp_arp_sup_cache_entry_t),
     MM_REG_STRUCT2(vlan_8021q_hdr_t),

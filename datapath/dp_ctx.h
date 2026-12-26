@@ -15,7 +15,7 @@
  * Key members:
  *   - dp_ev_dis / dp_purger_ev_dis : Event dispatchers (DP thread, purger).
  *   - dp_recvr_pkt_q / cp_to_dp_xmit_intf_pkt_q / dp_ipc_q : Packet queues.
- *   - dp_vrf_table / dp_vlan_intf_ht : Lookup tables.
+ *   - dp_vrf_table / vlan_intf_table : Lookup tables.
  *   - vlan_vni_ht : VLAN–VNI mapping (atomic for lock-free access).
  * =============================================================================
  */
@@ -33,7 +33,7 @@ typedef struct vlan_vni_ht_db_ vlan_vni_ht_db_t;
 typedef struct dp_intf_ dp_intf_t;
 typedef struct dp_vrf_ dp_vrf_t;
 typedef struct avltree avltree_t;
-
+typedef struct flow_mgr_ flow_mgr_t;
 struct ping_ctx_;
 struct rte_mempool;
 
@@ -44,6 +44,7 @@ struct rte_mempool;
 #include "../libs/notifc/notif.h"
 #include "../libs/common/cmn_struct.h"
 #include "Interface/intf_cons.h"
+#include "dp_defer_free.h"
 #include "Layer2/MacNexthop/L2FwdObject.h"
 
 #pragma pack(push, 8)
@@ -78,8 +79,9 @@ typedef struct dp_ctx_ {
 
     /* VRF table indexed by vrf_id */
     dp_vrf_t *dp_vrf_table[DP_MAX_VRF];
-    /* VLAN interface table (key: vlan-id) */
-    hashtable_t *dp_vlan_intf_ht;
+    /* VLAN interface table indexed by vlan-id. Written by dp_ev_dis only,
+        packet threads read it without a lock */
+    dp_intf_t *vlan_intf_table[DP_MAX_VLAN_SUPORT];
     /* VLAN–VNI mapping (VXLAN); atomic for lock-free updates */
 
     std::atomic<vlan_vni_ht_db_t *> vlan_vni_ht;
@@ -114,6 +116,9 @@ typedef struct dp_ctx_ {
     /* Array of mempool buffer, indexed by Numa Node IDs*/
     struct rte_mempool **mbuf_pools;
 
+    /* flow_mgr */
+    flow_mgr_t *flow_mgr;
+
     /* ARP Suppression Caches, Keyed by BD-ID, its a HT of HT*/
     hashtable_t *evpn_arp_suppression_cache_db;
 
@@ -126,9 +131,14 @@ typedef struct dp_ctx_ {
     cleared when done, read by DP ICMP handler */
     struct ping_ctx_ *active_ping_ctx;
 
-    /* Single periodic GC scan timer (replaces per-entry ARP/MAC timers).
+    /* Periodic ARP GC scan timer (replaces per-entry timers).
      * Registered on dp_wt; fires every DP_TABLE_SCAN_INTERVAL_SECS. */
     wheel_timer_elem_t *table_scan_timer;
+    /* Same for the MAC tables, every DP_MAC_AGING_SCAN_INTERVAL_SECS */
+    wheel_timer_elem_t *mac_aging_timer;
+
+    /* Unlinked objects waiting to be freed */
+    dp_defer_free_q_t defer_free_q;
 
 } dp_ctx_t;
 

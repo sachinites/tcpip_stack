@@ -1,13 +1,13 @@
 /*
  * =============================================================================
  * File: dp_intf_store.h
- * Description: Interface hashtable and lifecycle (create, lookup, insert, delete).
+ * Description: Interface tables and lifecycle (create, lookup, insert, delete).
  * =============================================================================
  *
  * Design:
  *   - Interface table: indexed by port_id (ifindex) in dp_ctx_t::intf_table[];
  *     dp_insert_interface, dp_schedule_interface_delete, dp_delete_interface.
- *   - VLAN interface table: keyed by vlan_id; dp_init_vlan_intf_hashtable,
+ *   - VLAN interface table: indexed by vlan_id in dp_ctx_t::vlan_intf_table[];
  *     dp_look_up_interface_by_vlan_id, dp_insert_vlan_interface,
  *     dp_remove_vlan_interface.
  *   - dp_create_interface: allocates and initializes a new dp_intf_t.
@@ -23,7 +23,6 @@
 #include "intf_cons.h"
 #include "../../tcpconst.h"
 
-typedef  struct hashtable hashtable_t;
 typedef struct dp_intf_ dp_intf_t;
 typedef struct dp_ctx_ dp_ctx_t;
 typedef struct dp_vrf_ dp_vrf_t;
@@ -64,25 +63,21 @@ dp_vlan_unbind_port (dp_intf_t *vlan_intf,
 bool
 dp_is_vlan_member (bitmap_t *vlan_bitmap, uint16_t vlan_id);
 
-dp_intf_t *
-dp_look_up_interface_by_vlan_id(hashtable_t *ht, uint16_t vlan_id);
-
 void 
 dp_check_and_free_interface (dp_intf_t *intf);
 
-/* Vlan interface Hash table Mgmt */
+/* Vlan interface table Mgmt */
 
-void 
-dp_init_vlan_intf_hashtable (hashtable_t **ht);
-
+/* Lock-free, callable from any thread */
 dp_intf_t *
-dp_look_up_interface_by_vlan_id (hashtable_t *ht, uint16_t vlan_id);
+dp_look_up_interface_by_vlan_id (dp_ctx_t *dp_ctx, uint16_t vlan_id);
 
 void
-dp_insert_vlan_interface (hashtable_t *ht, dp_intf_t *intf);
+dp_insert_vlan_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf);
 
+/* Returns the removed interface, or NULL. The caller must free it after a grace period */
 dp_intf_t *
-dp_remove_vlan_interface (hashtable_t *ht, uint16_t vlan_id) ;
+dp_remove_vlan_interface (dp_ctx_t *dp_ctx, uint16_t vlan_id) ;
 
 #define DP_FOR_ALL_INTF(dp_ctx_ptr, intf_ptr) { \
     for (int i = 0; i < DP_MAX_INTF; i++) {   \

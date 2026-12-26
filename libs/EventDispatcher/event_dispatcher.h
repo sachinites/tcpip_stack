@@ -32,6 +32,7 @@
 typedef struct event_dispatcher_ event_dispatcher_t;
 typedef struct task_ task_t;
 typedef struct pkt_q_ pkt_q_t;
+typedef struct task_sync_ task_sync_t;
 
 typedef void (*event_cbk)(event_dispatcher_t *, void *, uint32_t );
 
@@ -97,7 +98,7 @@ struct task_{
 	task_type_t task_type;
 	bool re_schedule;
 	task_priority_t priority;
-	pthread_cond_t *app_cond_var; /* For synchronous Schedules */
+	task_sync_t *sync; /* For synchronous Schedules, protected by ev_dis_mutex */
 	glthread_t glue;
 };
 GLTHREAD_TO_STRUCT(glue_to_task, task_t, glue);
@@ -172,7 +173,16 @@ task_create_new_job(
 	task_type_t task_type,
 	task_priority_t priority);
 
-task_t *
+/* Run cbk on ev_dis's thread and wait for it to finish.
+ *
+ * Returns true if the job has finished. Returns false if it was cancelled, or if
+ * it did not finish within EV_DIS_SYNC_JOB_TIMEOUT_SEC. In the latter case the job
+ * is NOT cancelled, it still runs later. Hence 'data' must never point to memory
+ * which the caller releases or reuses on return, let the cbk free it.
+ *
+ * When called on ev_dis's own thread, cbk is invoked directly, ahead of the jobs
+ * which are already queued. Only TASK_ONE_SHOT jobs are supported. */
+bool
 task_create_new_job_synchronous(
 	event_dispatcher_t *ev_dis,
     void *data,

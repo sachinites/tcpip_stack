@@ -26,6 +26,7 @@
 #include <assert.h>
 #include "vlan_vni_ht.h"
 #include "../../dp_ctx.h"
+#include "../../dp_uapi.h"
 #include "../../../libs/LinuxMemoryManager/uapi_mm.h"
 #include "../../../lmm_enums.h"
 #include "../../../libs/Tracer/tracer.h"
@@ -175,12 +176,13 @@ vlan_vni_ht_vni_to_vlan_lookup(dp_ctx_t *dp_ctx, uint32_t vni_id) {
     return result;
 }
 
-/* Add mapping with atomic update */
+/* Add mapping */
 bool 
 vlan_vni_ht_add_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id, uint32_t vni_id) {
-    /* Step 1: Atomically set pointer to NULL and cache it */
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+
+    /* Step 1: Get the database */
     vlan_vni_ht_db_t *cached_db = vlan_vni_ht_get_db(dp_ctx);
-    vlan_vni_ht_clear_db(dp_ctx);
     
     if (!cached_db) {
         /* First time - create new database */
@@ -188,7 +190,11 @@ vlan_vni_ht_add_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id, uint32_t vni_id) {
         if (!cached_db) {
             return false;
         }
+        vlan_vni_ht_set_db(dp_ctx, cached_db);
     }
+
+    /* Packet threads do their lookups under the same mutex */
+    pthread_mutex_lock(&cached_db->mutex);
     
     /* Step 2: Check if mapping already exists and remove it */
     vlan_vni_ht_entry_t *existing_vlan_entry = NULL;
@@ -229,8 +235,7 @@ vlan_vni_ht_add_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id, uint32_t vni_id) {
     /* Step 3: Create new VLAN -> VNI entry */
     vlan_vni_ht_entry_t *vlan_entry = (vlan_vni_ht_entry_t *)calloc(1, sizeof(vlan_vni_ht_entry_t));
     if (!vlan_entry) {
-        /* Restore cached pointer on failure */
-        vlan_vni_ht_set_db(dp_ctx, cached_db);
+        pthread_mutex_unlock(&cached_db->mutex);
         return false;
     }
     vlan_entry->vlan_id = vlan_id;
@@ -240,8 +245,7 @@ vlan_vni_ht_add_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id, uint32_t vni_id) {
     vni_vlan_ht_entry_t *vni_entry = (vni_vlan_ht_entry_t *)calloc(1, sizeof(vni_vlan_ht_entry_t));
     if (!vni_entry) {
         free(vlan_entry);
-        /* Restore cached pointer on failure */
-        vlan_vni_ht_set_db(dp_ctx, cached_db);
+        pthread_mutex_unlock(&cached_db->mutex);
         return false;
     }
     vni_entry->vni_id = vni_id;
@@ -255,8 +259,7 @@ vlan_vni_ht_add_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id, uint32_t vni_id) {
         free(vni_entry);
         if (vlan_key) free(vlan_key);
         if (vni_key) free(vni_key);
-        /* Restore cached pointer on failure */
-        vlan_vni_ht_set_db(dp_ctx, cached_db);
+        pthread_mutex_unlock(&cached_db->mutex);
         return false;
     }
     *vlan_key = vlan_id;
@@ -269,16 +272,15 @@ vlan_vni_ht_add_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id, uint32_t vni_id) {
         free(vni_entry);
         free(vlan_key);
         free(vni_key);
-        /* Restore cached pointer on failure */
-        vlan_vni_ht_set_db(dp_ctx, cached_db);
+        pthread_mutex_unlock(&cached_db->mutex);
         return false;
     }
     
     /* Step 7: Update entry count */
     cached_db->entry_count++;
     
-    /* Step 8: Atomically set back the pointer to hashtables */
-    vlan_vni_ht_set_db(dp_ctx, cached_db);
+    /* Step 8: Let the readers in */
+    pthread_mutex_unlock(&cached_db->mutex);
     
     tracer(dp_ctx->dptr, DL2SW, 
            "VLAN-VNI HT: Added mapping VLAN %u -> VNI %u (total: %u entries)\n", 
@@ -287,23 +289,27 @@ vlan_vni_ht_add_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id, uint32_t vni_id) {
     return true;
 }
 
-/* Remove mapping with atomic update */
+/* Remove mapping */
 bool 
 vlan_vni_ht_remove_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id) {
-    /* Step 1: Atomically set pointer to NULL and cache it */
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+
+    /* Step 1: Get the database */
     vlan_vni_ht_db_t *cached_db = vlan_vni_ht_get_db(dp_ctx);
-    vlan_vni_ht_clear_db(dp_ctx);
     
     if (!cached_db) {
         /* No hashtable exists - nothing to remove */
         return false;
     }
+
+    /* Packet threads do their lookups under the same mutex */
+    pthread_mutex_lock(&cached_db->mutex);
     
     /* Step 2: Search for the VLAN mapping */
     vlan_vni_ht_entry_t *vlan_entry = (vlan_vni_ht_entry_t *)hashtable_search(cached_db->vlan_to_vni_ht, &vlan_id);
     if (!vlan_entry) {
-        /* VLAN mapping not found - restore pointer and return false */
-        vlan_vni_ht_set_db(dp_ctx, cached_db);
+        /* VLAN mapping not found */
+        pthread_mutex_unlock(&cached_db->mutex);
         return false;
     }
     
@@ -327,8 +333,8 @@ vlan_vni_ht_remove_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id) {
         cached_db->entry_count--;
     }
     
-    /* Step 7: Atomically set back the pointer to hashtables */
-    vlan_vni_ht_set_db(dp_ctx, cached_db);
+    /* Step 7: Let the readers in */
+    pthread_mutex_unlock(&cached_db->mutex);
     
     tracer(dp_ctx->dptr, DL2SW, 
            "VLAN-VNI HT: Removed mapping VLAN %u -> VNI %u (total: %u entries)\n", 
@@ -337,23 +343,27 @@ vlan_vni_ht_remove_mapping(dp_ctx_t *dp_ctx, uint16_t vlan_id) {
     return true;
 }
 
-/* Remove mapping by VNI with atomic update */
+/* Remove mapping by VNI */
 bool 
 vlan_vni_ht_remove_mapping_by_vni(dp_ctx_t *dp_ctx, uint32_t vni_id) {
-    /* Step 1: Atomically set pointer to NULL and cache it */
+    ASSERT_ON_DP_EV_DIS(dp_ctx);
+
+    /* Step 1: Get the database */
     vlan_vni_ht_db_t *cached_db = vlan_vni_ht_get_db(dp_ctx);
-    vlan_vni_ht_clear_db(dp_ctx);
     
     if (!cached_db) {
         /* No hashtable exists - nothing to remove */
         return false;
     }
+
+    /* Packet threads do their lookups under the same mutex */
+    pthread_mutex_lock(&cached_db->mutex);
     
     /* Step 2: Search for the VNI mapping */
     vni_vlan_ht_entry_t *vni_entry = (vni_vlan_ht_entry_t *)hashtable_search(cached_db->vni_to_vlan_ht, &vni_id);
     if (!vni_entry) {
-        /* VNI mapping not found - restore pointer and return false */
-        vlan_vni_ht_set_db(dp_ctx, cached_db);
+        /* VNI mapping not found */
+        pthread_mutex_unlock(&cached_db->mutex);
         return false;
     }
     
@@ -377,8 +387,8 @@ vlan_vni_ht_remove_mapping_by_vni(dp_ctx_t *dp_ctx, uint32_t vni_id) {
         cached_db->entry_count--;
     }
     
-    /* Step 7: Atomically set back the pointer to hashtables */
-    vlan_vni_ht_set_db(dp_ctx, cached_db);
+    /* Step 7: Let the readers in */
+    pthread_mutex_unlock(&cached_db->mutex);
     
     tracer(dp_ctx->dptr, DL2SW, 
            "VLAN-VNI HT: Removed mapping VNI %u -> VLAN %u (total: %u entries)\n", 

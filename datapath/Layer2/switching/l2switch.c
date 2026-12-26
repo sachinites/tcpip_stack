@@ -55,6 +55,22 @@ dp_promote_pkt_to_layer3(dp_ctx_t *dp_ctx,
                       dp_intf_t *interface, 
                       struct rte_mbuf *mbuf);
 
+/* For the traces. The MAC may not be known, and its port may change or be deleted
+ * at any time, hence the entry and the interface table are read only once. */
+static const char *
+l2_switch_cached_intf_name(dp_ctx_t *dp_ctx, const mac_table_entry_t *entry)
+{
+    dp_intf_t *intf;
+    uint32_t ifindex = entry ?
+        __atomic_load_n(&entry->lcl_ifindex, __ATOMIC_RELAXED) : 0;
+
+    if (!ifindex || ifindex >= DP_MAX_INTF)
+        return "Nil";
+
+    intf = __atomic_load_n(&dp_ctx->intf_table[ifindex], __ATOMIC_ACQUIRE);
+    return intf ? intf->if_name : "Nil";
+}
+
 void
 l2_switch_perform_mac_learning(dp_ctx_t *dp_ctx,
                                vlan_id_t vlan_id,
@@ -80,7 +96,7 @@ l2_switch_perform_mac_learning(dp_ctx_t *dp_ctx,
 
             tracer(dp_ctx->dptr, DL2SW, 
                 "Mac Table : Mac Learning Skipped, rec_intf:%s, cached intf:%s\n", 
-                oif->if_name, dp_ctx->intf_table[existing->lcl_ifindex]->if_name);
+                oif->if_name, l2_switch_cached_intf_name(dp_ctx, existing));
 
             if (!(existing->flags & MAC_STATIC))
                 mac_table_entry_touch(existing);
@@ -105,25 +121,18 @@ mac_table_entry_xmit_frame (dp_ctx_t *dp_ctx,
 {
     struct rte_mbuf *mbuf2;
     mac_fwd_object_t *fwd_obj;
+    const mac_oif_list_t *list;
     uint16_t i;
-    uint16_t remaining;
 
     if (mac_table_entry_is_broadcast(mac_entry)) {
 
-        remaining = 0;
-        for (i = 0; i < mac_entry->oif_count; i++) {
-            if (mac_entry->oifs[i])
-                remaining++;
-        }
+        list = mac_table_entry_get_oifs(mac_entry);
 
-        for (i = 0; i < mac_entry->oif_count; i++) {
+        for (i = 0; list && i < list->count; i++) {
 
-            fwd_obj = mac_entry->oifs[i];
-            if (!fwd_obj)
-                continue;
+            fwd_obj = list->oifs[i];
 
-            remaining--;
-            if (remaining > 0) {
+            if (i + 1 < list->count) {
                 /* Still more ports after this — must clone. */
                 mbuf2 = PKT_MBUF_DUP(mbuf);
                 dp_l2fwd(dp_ctx, fwd_obj, mbuf2);
@@ -335,7 +344,7 @@ void l2_switch_recv_frame(dp_ctx_t *dp_ctx,
         pkt_tracer(mbuf, dp_ctx->dptr, DL2SW, 
                 "Mac Table : Mac Learning, rec_intf:%s, cached intf:%s\n", 
                 interface->if_name, 
-                existing->lcl_ifindex ? dp_ctx->intf_table[existing->lcl_ifindex]->if_name : "Nil");
+                l2_switch_cached_intf_name(dp_ctx, existing));
 
         l2_switch_perform_mac_learning(dp_ctx, vlan_id,
             vlan_ethernet_hdr->src_mac.mac, interface, 0);
@@ -344,7 +353,7 @@ void l2_switch_recv_frame(dp_ctx_t *dp_ctx,
 
         pkt_tracer(mbuf, dp_ctx->dptr, DL2SW, 
                 "Mac Table : Mac Learning Skipped, rec_intf:%s, cached intf:%s\n", 
-                interface->if_name, dp_ctx->intf_table[existing->lcl_ifindex]->if_name);
+                interface->if_name, l2_switch_cached_intf_name(dp_ctx, existing));
 
         mac_table_entry_touch(existing);
     }

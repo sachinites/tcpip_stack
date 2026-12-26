@@ -15,10 +15,15 @@
  *   After rte_hash_del_key() the entry is scheduled for deferred free via a
  *   DP_TABLE_GC_DELAY_MS wheel-timer callback on dp_ev_dis.  Readers that
  *   fetched the pointer before deletion have this window to finish.
+ *   The hash slot of the key is recycled after the same delay, see dp_hash_gc.h.
  *
- * The pthread_rwlock and glthread list previously used for the ARP table
- * are removed.  Only arp_entry_t::arp_pending_list (a per-entry list of
- * packets waiting for ARP resolution) keeps using glthread.
+ * Interface lifetime:
+ *   entry->oif is not reference counted.  The entries of an interface are purged
+ *   when it leaves the VRF or, for an AC, the BD : this is before the interface
+ *   is freed, and the learn jobs still queued are dropped by dp_ev_dis.
+ *
+ * Packets which trigger ARP are black holed: they are never queued on the
+ * ARP entry, so an unresolved (sane) entry holds no packets.
  * =============================================================================
  */
 
@@ -27,9 +32,9 @@
 
 #include <time.h>
 #include "../../../libs/common/cmn_struct.h"
-#include "../../../libs/gluethread/glthread.h"
 #include "../../../tcpconst.h"
 #include "../../dp_const.h"
+#include "../../dp_hash_gc.h"
 
 typedef struct rte_mbuf pkt_mbuf_t;
 typedef struct arp_hdr_ arp_hdr_t;
@@ -58,30 +63,13 @@ typedef struct arp_hash_key_ {
 
 typedef struct arp_table_ {
     struct rte_hash *hash;   /* keyed by arp_hash_key_t; single-writer dp_ev_dis */
+    dp_hash_gc_t gc;         /* slots of deleted keys, until they can be reused */
 } arp_table_t;
 
-/* -------------------------------------------------------------------------
- * Per-entry pending-packet: a packet waiting for ARP resolution.
- * ---------------------------------------------------------------------- */
-typedef struct arp_pending_entry_ arp_pending_entry_t;
 typedef struct arp_entry_ arp_entry_t;
-typedef void (*arp_processing_fn)(dp_ctx_t *,
-                                  dp_intf_t *,
-                                  arp_entry_t *,
-                                  arp_pending_entry_t *);
-
-struct arp_pending_entry_ {
-    glthread_t arp_pending_entry_glue;
-    arp_processing_fn cb;
-    struct rte_mbuf *mbuf;
-};
-
-GLTHREAD_TO_STRUCT(arp_pending_entry_glue_to_arp_pending_entry,
-    arp_pending_entry_t, arp_pending_entry_glue);
 
 /* -------------------------------------------------------------------------
  * ARP entry.
- * arp_pending_list : glthread list of pending arp_pending_entry_t.
  * arp_table        : back-reference so GC callback can del the key.
  * last_used        : wall-clock seconds, written by forwarding threads
  *                    (relaxed atomic store), read by the GC scan on dp_ev_dis.
@@ -90,8 +78,6 @@ GLTHREAD_TO_STRUCT(arp_pending_entry_glue_to_arp_pending_entry,
  *                    unresolved entry is reclaimed promptly by the GC.
  * ---------------------------------------------------------------------- */
 struct arp_entry_ {
-    
-    glthread_t arp_pending_list;
     mac_addr_t mac_addr;
     uint16_t proto;
     uint32_t ip_addr;      /* hash key */
@@ -102,8 +88,6 @@ struct arp_entry_ {
 };
 
 #pragma pack(pop)
-
-GLTHREAD_TO_STRUCT(arp_pending_list_to_arp_entry, arp_entry_t, arp_pending_list);
 
 #define IS_ARP_ENTRIES_EQUAL(e1, e2)                                   \
     ((e1)->ip_addr == (e2)->ip_addr &&                                  \
@@ -143,8 +127,7 @@ arp_entry_t *arp_table_lookup(arp_table_t *arp_table, uint32_t ip_addr);
 bool arp_table_entry_add(dp_ctx_t *dp_ctx,
                          dp_vrf_t *vrf,
                          arp_table_t *arp_table,
-                         arp_entry_t *arp_entry,
-                         glthread_t **arp_pending_list);
+                         arp_entry_t *arp_entry);
 
 void arp_entry_delete(dp_ctx_t *dp_ctx, dp_vrf_t *vrf,
                       uint32_t ip_addr, uint16_t proto);
@@ -156,8 +139,7 @@ void arp_entry_delete_by_interface(dp_ctx_t *dp_ctx,
 void create_update_arp_sane_entry(dp_ctx_t *dp_ctx,
                                   dp_vrf_t *vrf,
                                   arp_table_t *arp_table,
-                                  uint32_t ip_addr,
-                                  struct rte_mbuf *mbuf);
+                                  uint32_t ip_addr);
 
 void arp_table_update_from_arp_pkt(dp_ctx_t *dp_ctx,
                                      dp_vrf_t *vrf,
@@ -174,22 +156,21 @@ bool arp_entry_add(dp_ctx_t *dp_ctx,
 
 /* -------------------------------------------------------------------------
  * GC delete — called from the periodic table GC scan on dp_ev_dis.
- * Removes the entry from the hash, drains pending packets, and schedules
- * deferred memory free (DP_TABLE_GC_DELAY_MS grace period).
+ * Removes the entry from the hash and schedules deferred memory free
+ * (DP_TABLE_GC_DELAY_MS grace period).
  * ---------------------------------------------------------------------- */
 void arp_entry_schedule_delete(dp_ctx_t *dp_ctx, arp_entry_t *arp_entry);
 
 /* -------------------------------------------------------------------------
- * Pending-entry management
- * ---------------------------------------------------------------------- */
-void add_arp_pending_entry(dp_ctx_t *dp_ctx,
-                           arp_entry_t *arp_entry,
-                           arp_processing_fn cb,
-                           struct rte_mbuf *mbuf);
-
-/* -------------------------------------------------------------------------
  * ARP packet processing (posts jobs to dp_ev_dis from packet threads)
  * ---------------------------------------------------------------------- */
+
+/* Learn the sender of a received ARP packet, callable from any thread */
+void arp_learn_from_arp_pkt(dp_ctx_t *dp_ctx,
+                            dp_vrf_t *vrf,
+                            arp_hdr_t *arp_hdr,
+                            dp_intf_t *iif);
+
 void send_arp_broadcast_request(dp_ctx_t *dp_ctx,
                                 dp_vrf_t *vrf,
                                 dp_intf_t *oif,

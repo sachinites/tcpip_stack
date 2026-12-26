@@ -29,14 +29,13 @@ typedef struct mac_update_msg_ {
  * ARP table update message (component_type = ARP_TABLE).
  *
  * op = ARP_MSG_RESOLVE:
- *   dp_ev_dis creates a sane ARP entry for ip_addr, appends mbuf_ptr
- *   (already ref-counted by caller) to the pending list, then sends
- *   an ARP broadcast request out of the interface at oif_ifindex.
+ *   dp_ev_dis creates a sane ARP entry for ip_addr, then sends an ARP
+ *   broadcast request out of the interface at oif_ifindex.
  *
  * op = ARP_MSG_UPDATE_FROM_PKT:
  *   dp_ev_dis updates/installs a full ARP entry built from a received
  *   ARP packet (reply or overheard request): key = ip_addr, value =
- *   {src_mac, oif_ifindex, proto}.  Pending packets are flushed.
+ *   {src_mac, oif_ifindex, proto}.
  *
  * op = ARP_MSG_DELETE:
  *   dp_ev_dis removes the entry matching ip_addr + proto.
@@ -52,8 +51,9 @@ typedef struct arp_update_msg_ {
     uint32_t ip_addr;        /* target IP (RESOLVE) or sender IP (UPDATE) */
     uint32_t oif_ifindex;    /* OIF port_id (RESOLVE) or IIF port_id (UPDATE) */
     uint8_t  src_mac[6];     /* sender MAC — populated for UPDATE_FROM_PKT */
-    uint16_t _pad;
-    uintptr_t mbuf_ptr;      /* ref-counted mbuf for RESOLVE (0 for others) */
+    uint8_t  iif_is_ac;      /* UPDATE: IIF is the BD AC on top of oif_ifindex, an AC
+                                has the port_id of its underlying interface */
+    uint8_t  _pad;
 } arp_update_msg_t;
 
 typedef struct dp_vrf_create_msg_ {
@@ -188,7 +188,8 @@ typedef enum DP_COMPONENT_TYPE_ {
     INTF_TABLE,
     VRF_TABLE,
     DP_GENERICS,
-    ARP_TABLE,       /* ARP table updates, posted by DP packet threads to dp_ev_dis */
+    ARP_TABLE, 
+    FLOW_UPDATES
 
 } DP_COMPONENT_TYPE_T;
 

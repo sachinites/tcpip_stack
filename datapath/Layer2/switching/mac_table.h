@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <time.h>
 #include "../../dp_const.h"
+#include "../../dp_hash_gc.h"
 #include "../../../libs/libtimer/WheelTimer.h"
 #include "../../../libs/common/cmn_struct.h"
 #include "../../../utils.h"
@@ -22,7 +23,11 @@
  *    timer callback on dp_ev_dis (DP_TABLE_GC_DELAY_MS) so that any
  *    reader that fetched the pointer just before deletion can finish safely.
  *  - All functions that mutate the table assert that they run on dp_ev_dis.
- *  - Each MAC entry stores interned mac_fwd_object_t pointers directly.
+ *  - Each MAC entry points to a list of interned mac_fwd_object_t pointers.
+ *    A list is never modified once published: dp_ev_dis builds a new list for
+ *    each change, publishes it with one release store, and frees the old one
+ *    after DP_TABLE_GC_DELAY_MS.  Readers must load the list once per packet,
+ *    with mac_table_entry_get_oifs(), and use only that copy of the pointer.
  *  - mac_table_entry_t.flags holds MAC_ORIGIN_FLAGS aggregated from oifs
  *    (set while any oif of that class is present; cleared when the last
  *    such oif is detached).  MAC_STATIC on the entry still gates aging/GC.
@@ -47,10 +52,14 @@ typedef struct mac_table_key_ {
     uint8_t  mac[6];
 } mac_table_key_t;
 
+/* Nexthops of a MAC entry. Immutable once published, there are no NULL slots */
+typedef struct mac_oif_list_ {
+    uint16_t count;
+    mac_fwd_object_t *oifs[];           /* interned forwarding objects */
+} mac_oif_list_t;
+
 typedef struct mac_table_entry_ {
-    mac_fwd_object_t **oifs;            /* interned forwarding objects */
-    uint16_t oif_count;
-    uint16_t oif_cap;
+    mac_oif_list_t *oif_list;   /* NULL if none. Read with mac_table_entry_get_oifs() */
     uint16_t flags;     /* MAC_ORIGIN_FLAGS: OR of present oif origin classes */
     uint16_t vlan_id;
     mac_addr_t mac;
@@ -74,6 +83,7 @@ typedef struct mac_table_entry_ {
 typedef struct mac_table_ {
     struct rte_hash *hash;    /* keyed by mac_table_key_t; single-writer dp_ev_dis */
     uint32_t entry_count;
+    dp_hash_gc_t gc;          /* slots of deleted keys, until they can be reused */
 } mac_table_t;
 
 #pragma pack(pop)
@@ -88,8 +98,9 @@ void destroy_mac_table(dp_ctx_t *dp_ctx, mac_table_t *mac_table);
 /* Deferred destroy of an entire MAC table (hash + all entries). */
 void mac_table_schedule_gc(dp_ctx_t *dp_ctx, mac_table_t *mac_table);
 
-/* Notify CP of a BD MAC learn/unlearn via the BD lmac_queue (if enabled). */
-void
+/* Notify CP of a BD MAC learn/unlearn via the BD lmac_queue (if enabled).
+ * Returns false if CP should have been notified, but the queue is full. */
+bool
 dp_bd_mac_notify_cp(dp_ctx_t *dp_ctx,
                     uint32_t bd_ifindex,
                     const uint8_t *mac_addr,
@@ -120,6 +131,14 @@ mac_table_entry_is_broadcast(const mac_table_entry_t *entry)
     return IS_MAC_BROADCAST_ADDR(entry->mac.mac);
 }
 
+/* The nexthops of the entry, NULL if none. The entry may get another list at any
+ * time, so call it once and use the returned list for the whole operation. */
+static inline const mac_oif_list_t *
+mac_table_entry_get_oifs(const mac_table_entry_t *entry)
+{
+    return __atomic_load_n(&entry->oif_list, __ATOMIC_ACQUIRE);
+}
+
 /* ECMP: select one MacFwdObject for unicast entries (round-robin nh_index).
  * Returns NULL for broadcast MAC entries or when no valid nexthop exists. */
 mac_fwd_object_t *
@@ -139,18 +158,31 @@ static inline bool
 mac_table_entry_skip_mac_learning(const mac_table_entry_t *entry,
                                   uint32_t ingress_ifindex)
 {
-    return entry && entry->lcl_ifindex != 0 &&
-           entry->lcl_ifindex == ingress_ifindex;
+    uint32_t lcl_ifindex;
+
+    if (!entry)
+        return false;
+
+    /* Read once, dp_ev_dis may change it at any time */
+    lcl_ifindex = __atomic_load_n(&entry->lcl_ifindex, __ATOMIC_RELAXED);
+    return lcl_ifindex != 0 && lcl_ifindex == ingress_ifindex;
 }
 
 /* -------------------------------------------------------------------------
  * Write path — must be called from dp_ev_dis thread ONLY
  * ---------------------------------------------------------------------- */
+
+/* Add a nexthop to the entry of this MAC, which is created if needed.
+ * The nexthops being replaced are removed in the same update, so that packet
+ * threads never find the MAC without a nexthop :
+ *  - DP-learned port : the non-static nexthops on other local ports (MAC move)
+ *  - replace_dp_learned : all the DP-learned nexthops */
 void mac_table_entry_add(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
                          uint8_t *mac_addr, uint16_t vlan_id,
                          uint16_t flags,
                          mac_fwd_object_t *fwd_tmpl,
-                         uint32_t ip_addr);
+                         uint32_t ip_addr,
+                         bool replace_dp_learned);
 
 void mac_table_entry_delete(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
                             uint8_t *mac_addr, uint16_t vlan_id,
@@ -158,15 +190,6 @@ void mac_table_entry_delete(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
 
 void mac_table_entry_delete2(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
                              uint16_t vlan_id, uint8_t *mac_addr);
-
-/* Remove L2_FWD_PORT nexthops on other local ifindexes (MAC move).
- * protect_static: keep oifs marked MAC_STATIC. */
-void
-mac_table_entry_detach_conflicting_local_port(
-        dp_ctx_t *dp_ctx,
-        mac_table_entry_t *entry,
-        uint32_t keep_ifindex,
-        bool protect_static);
 
 /* GC delete — called from the periodic table GC scan on dp_ev_dis. */
 void mac_table_gc_delete_entry(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
@@ -177,7 +200,7 @@ void mac_table_gc_delete_entry(dp_ctx_t *dp_ctx, mac_table_t *mac_table,
 void mac_table_delete_all_dynamic(dp_ctx_t *dp_ctx, mac_table_t *mac_table);
 
 /* -------------------------------------------------------------------------
- * Show — safe to call from dp_ev_dis; uses rte_hash_iterate
+ * Show — on dp_ev_dis only
  * ---------------------------------------------------------------------- */
 void show_mac_table(dp_ctx_t *dp_ctx, mac_table_t *mac_table, uint16_t vlan_id);
 
@@ -193,12 +216,14 @@ void l2_switch_recv_frame(dp_ctx_t *dp_ctx,
  * OIF list helpers (called only from dp_ev_dis write path)
  * ---------------------------------------------------------------------- */
 bool mac_table_entry_attach_fwd(dp_ctx_t *dp_ctx, mac_table_entry_t *mac_entry,
-                                mac_fwd_object_t *fwd_tmpl);
+                                mac_fwd_object_t *fwd_tmpl,
+                                bool replace_dp_learned);
 bool mac_table_entry_detach_fwd(dp_ctx_t *dp_ctx, mac_table_entry_t *mac_entry,
                                 mac_fwd_object_t *fwd_obj);
 mac_fwd_object_t *mac_table_entry_find_fwd(mac_table_entry_t *mac_entry,
                                            mac_fwd_object_t *fwd_obj);
 bool mac_table_entry_has_oifs(mac_table_entry_t *mac_entry);
+/* Only for an entry which no reader can be using, the list is freed at once */
 void mac_table_entry_clear_oifs(dp_ctx_t *dp_ctx, mac_table_entry_t *mac_entry);
 
 #endif /* __MAC_TABLE_H__ */

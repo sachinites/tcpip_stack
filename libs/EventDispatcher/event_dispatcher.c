@@ -75,6 +75,69 @@ event_dispatcher_pin_thread_to_core(pthread_t thread, int core_id) {
 
 #define EVENT_DIS_PREEMPT_INTERVAL_IN_MSEC	500
 
+/* How long the caller of a synchronous job waits for the job to finish */
+#ifndef EV_DIS_SYNC_JOB_TIMEOUT_SEC
+#define EV_DIS_SYNC_JOB_TIMEOUT_SEC	10
+#endif
+
+/* Rendezvous between the caller of a synchronous job and the dispatcher.
+ *
+ * The task itself is always owned and freed by the dispatcher, the caller must
+ * not touch it once it is queued. The two share only this object, protected by
+ * ev_dis_mutex. Whoever leaves last frees it : the caller if the job is done, the
+ * dispatcher if the caller has given up waiting. */
+struct task_sync_ {
+
+	pthread_cond_t cond;
+	bool done;			/* job has finished, or is cancelled */
+	bool cancelled;
+	bool waiter_gone;	/* caller timed out, nobody is waiting */
+};
+
+/* The dispatcher whose thread we are running on, NULL on any other thread */
+static __thread event_dispatcher_t *this_thread_ev_dis = NULL;
+
+static task_sync_t *
+task_sync_new(void) {
+
+	pthread_condattr_t attr;
+	task_sync_t *sync = (task_sync_t *)calloc(1, sizeof(task_sync_t));
+
+	/* Monotonic, so that the timeout is immune to wall clock changes */
+	pthread_condattr_init(&attr);
+	pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&sync->cond, &attr);
+	pthread_condattr_destroy(&attr);
+	return sync;
+}
+
+static void
+task_sync_free(task_sync_t *sync) {
+
+	pthread_cond_destroy(&sync->cond);
+	free(sync);
+}
+
+/* The job will not run anymore, release its caller. ev_dis_mutex must be held. */
+static void
+task_sync_complete(task_t *task, bool cancelled) {
+
+	task_sync_t *sync = task->sync;
+
+	if (!sync) return;
+	task->sync = NULL;
+
+	if (sync->waiter_gone) {
+		task_sync_free(sync);
+		return;
+	}
+	sync->done = true;
+	sync->cancelled = cancelled;
+	/* Signalled with the mutex held : the caller cannot free the object
+	 * until we have released the mutex, i.e. are done with the object */
+	pthread_cond_signal(&sync->cond);
+}
+
 void
 event_dispatcher_init(event_dispatcher_t *ev_dis, const char *name){
 
@@ -140,22 +203,6 @@ event_dispatcher_schedule_task(event_dispatcher_t *ev_dis, task_t *task){
 	ev_dis->signal_sent_cnt++;
 	tracer (sched_tracer, DSCHED_DET, "%p : signal sent to dispatcher\n", ptr);
 
-	if (task->app_cond_var) {
-
-		tracer (sched_tracer, DSCHED_DET, "%p : Syn Task Waiting to return\n", ptr);
-		struct timespec ts;
-		clock_gettime(CLOCK_REALTIME, &ts);
-		ts.tv_sec += 10;
-		pthread_cond_timedwait(task->app_cond_var,
-						  &ev_dis->ev_dis_mutex, &ts);
-		EV_DIS_UNLOCK(ev_dis);
-		tracer (sched_tracer, DSCHED_DET, "%p : Syn Task Returned\n", ptr);
-		/* Task finished, free now */
-		free(task->app_cond_var);
-		free(task);
-		return true;
-	}
-
 	assert (!IS_GLTHREAD_LIST_EMPTY (&task->glue));
 	EV_DIS_UNLOCK(ev_dis);
 	return true;
@@ -172,16 +219,11 @@ eve_dis_process_task_post_call(event_dispatcher_t *ev_dis, task_t *task){
 
 		case TASK_ONE_SHOT:
 			if(task->re_schedule == false){
-				if(task->app_cond_var) {
-					/* We will free the task when it will be
- 					 * unlocked, dont free here */
-					tracer (sched_tracer, DSCHED_DET, 
-						"%p : Dispatcher sent Signal Syn Task\n", ptr);
-					pthread_cond_signal(task->app_cond_var);
-				}
-				else {
-					free(task);
-				}
+				EV_DIS_LOCK(ev_dis);
+				ev_dis->current_task = NULL;
+				task_sync_complete(task, false);
+				EV_DIS_UNLOCK(ev_dis);
+				free(task);
 			}
 			else{
 				task->re_schedule = false;
@@ -248,6 +290,8 @@ event_dispatcher_thread(void *arg) {
 	task_t *task;
 	event_dispatcher_t *ev_dis = (event_dispatcher_t *)arg;
 	void *ptr = (void *)(ev_dis->app_data);
+
+	this_thread_ev_dis = ev_dis;
 
 	while (1) {
 
@@ -390,7 +434,31 @@ task_create_new_job(
 	return task;
 }
 
-task_t *
+/* Synchronous job requested on the dispatcher's own thread. Waiting for the
+ * job would block the only thread which can run it, so run it here. */
+static void
+task_run_inline(event_dispatcher_t *ev_dis, task_t *task) {
+
+	task_t *outer_task;
+
+	EV_DIS_LOCK(ev_dis);
+	outer_task = ev_dis->current_task;
+	ev_dis->current_task = task;
+	EV_DIS_UNLOCK(ev_dis);
+
+	do {
+		task->re_schedule = false;
+		task->ev_cbk(ev_dis, task->data, task->data_size);
+		task->no_of_invocations++;
+	} while (task->re_schedule);
+
+	EV_DIS_LOCK(ev_dis);
+	ev_dis->current_task = outer_task;
+	EV_DIS_UNLOCK(ev_dis);
+	free(task);
+}
+
+bool
 task_create_new_job_synchronous(
 	event_dispatcher_t *ev_dis,
 	void *data,
@@ -398,17 +466,59 @@ task_create_new_job_synchronous(
 	task_type_t task_type,
 	task_priority_t priority) {
 
+	bool finished;
+	struct timespec ts;
+	task_sync_t *sync;
+
+	/* Other types of jobs never finish */
+	assert(task_type == TASK_ONE_SHOT);
+
 	task_t *task = create_new_task(data, 0, cbk);
 	task->task_type = task_type;
 	task->priority = priority;
-	task->app_cond_var = (pthread_cond_t *)calloc(1, sizeof(pthread_cond_t));
-	pthread_cond_init(task->app_cond_var, 0);
-	if (!event_dispatcher_schedule_task(ev_dis, task)) {
-		free(task->app_cond_var);
-		free(task);
-		return NULL;
+
+	if (this_thread_ev_dis == ev_dis) {
+		task_run_inline(ev_dis, task);
+		return true;
 	}
-	return task;								
+
+	sync = task_sync_new();
+	task->sync = sync;
+
+	if (!event_dispatcher_schedule_task(ev_dis, task)) {
+		task_sync_free(sync);
+		free(task);
+		return false;
+	}
+
+	/* The task belongs to the dispatcher from here on, it may already be freed */
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	ts.tv_sec += EV_DIS_SYNC_JOB_TIMEOUT_SEC;
+
+	EV_DIS_LOCK(ev_dis);
+
+	/* Loop, since the wait may also return without anybody having signalled */
+	while (!sync->done) {
+		if (pthread_cond_timedwait(&sync->cond, &ev_dis->ev_dis_mutex, &ts))
+			break;
+	}
+
+	if (!sync->done) {
+		/* Job is still queued or running, the dispatcher frees the object */
+		sync->waiter_gone = true;
+		EV_DIS_UNLOCK(ev_dis);
+		tracer (sched_tracer, DERR,
+			"event_dispatcher: %s : synchronous job (cbk=%p) not finished in %d sec, "
+			"caller stops waiting, job will still run\n",
+			ev_dis->name, (void *)cbk, EV_DIS_SYNC_JOB_TIMEOUT_SEC);
+		return false;
+	}
+
+	finished = !sync->cancelled;
+	EV_DIS_UNLOCK(ev_dis);
+	task_sync_free(sync);
+	return finished;
 }
 
 static void
@@ -433,8 +543,6 @@ event_dispatcher_cancel_queued_task(event_dispatcher_t *ev_dis, task_t *task){
 void
 task_cancel_job(event_dispatcher_t *ev_dis, task_t *task){
 
-	bool free_task = true;
-
 	EV_DIS_LOCK(ev_dis);
 
 	/* Dont kill yourself while you are still executing
@@ -450,10 +558,7 @@ task_cancel_job(event_dispatcher_t *ev_dis, task_t *task){
 		return;
 	}
 
-	if (task->app_cond_var) {
-		pthread_cond_signal(task->app_cond_var);
-		free_task = false;
-	}
+	task_sync_complete(task, true);
 
 	if (task->task_type == TASK_PKT_Q_JOB) {
 
@@ -473,9 +578,7 @@ task_cancel_job(event_dispatcher_t *ev_dis, task_t *task){
 		event_dispatcher_cancel_queued_task(ev_dis, task);
 		EV_DIS_UNLOCK(ev_dis);
 
-		if (free_task) {
-			free(task);
-		}
+		free(task);
 		return;
 	}
 
@@ -485,9 +588,7 @@ task_cancel_job(event_dispatcher_t *ev_dis, task_t *task){
 		event_dispatcher_cancel_queued_task(ev_dis, task);
 		EV_DIS_UNLOCK(ev_dis);
 
-		if (free_task) {
-			free(task);
-		}
+		free(task);
 		return;
 	}
 

@@ -12,6 +12,7 @@
 #include "ipv4/ipv4-fwd.h"
 #include "../Vrfs/dp_vrf.h"
 #include "../classifier/pkt_classifier.h"
+#include "../flows/dp_flow.h"
 
 extern void
 layer3_ipv6_route_pkt(dp_ctx_t *dp_ctx,
@@ -70,5 +71,10 @@ void dp_promote_pkt_to_layer3(dp_ctx_t *dp_ctx,
         in the pkt. L3 routing never push the pkt out of same interface
         in the same context */
     pkt_mbuf_clear_ingress_intf(mbuf);
+
+    /* interface is the L3 interface : routed port, SVI or BD. It is NULL for pkts which
+        the router sends to itself, these have no flow */
+    dp_intf_send_l3_flow_creation_request(dp_ctx, interface, mbuf);
+
     layer3_pkt_recv_from_layer2(dp_ctx, vrf, interface, mbuf);
 }

@@ -9,6 +9,8 @@
 #include "../Layer2/arp/arp.h"
 #include "../dp_uapi.h"
 #include "../dp_ctx.h"
+#include "../dp_const.h"
+#include "../../libs/libtimer/WheelTimer.h"
 
 void
 dp_init_vrf_table (dp_ctx_t *dp_ctx)
@@ -33,6 +35,7 @@ dp_insert_vrf (dp_ctx_t *dp_ctx, dp_vrf_t *vrf)
     dp_ctx->dp_vrf_table[vrf->vrf_id] = vrf;
 }
 
+/* Runs on dp_ev_dis, which is the only thread to modify the ARP table */
 static void
 dp_destroy_vrf_cbk (event_dispatcher_t *ev_dis,  void *arg, uint32_t arg_size) {
 
@@ -70,10 +73,13 @@ dp_delete_vrf(dp_ctx_t *dp_ctx, uint8_t vrf_id)
 
     dp_ctx->dp_vrf_table[vrf_id] = NULL;
 
-    task_create_new_job(EV_DP_PURGER(dp_ctx), (void *)vrf,
-                dp_destroy_vrf_cbk,
-                TASK_ONE_SHOT,
-                TASK_PRIORITY_GARBAGE_COLLECTOR);
+    /* Packet threads may still be using it */
+    timer_register_app_event(DP_TIMER(dp_ctx),
+                             dp_destroy_vrf_cbk,
+                             (void *)vrf,
+                             sizeof(*vrf),
+                             DP_VRF_DELETE_GRACE_MS,
+                             0);
 }
 
 dp_vrf_t *

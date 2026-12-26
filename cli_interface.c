@@ -43,17 +43,11 @@ task_cbk_handler_internal (event_dispatcher_t *ev_dis, void *arg, uint32_t arg_s
         unified_cli_data->tlv_stack,
         unified_cli_data->enable_or_disable);
 
-#ifndef ASYNC_MODE_DISABLED
-    if ((unified_cli_data->enable_or_disable == CONFIG_ENABLE ||
-        unified_cli_data->enable_or_disable == CONFIG_DISABLE))
+    /*  Free the memory now, the TLVs are our own copies */
+    while ((tlv = (tlv_struct_t *)pop(unified_cli_data->tlv_stack)))
     {
-        while ((tlv = (tlv_struct_t *)pop(unified_cli_data->tlv_stack)))
-        {
-            free(tlv);
-        }
+        free(tlv);
     }
-#endif 
-    /*  Free the memory now */
     free_stack(unified_cli_data->tlv_stack);
     free(unified_cli_data);
 }
@@ -104,17 +98,22 @@ void task_invoke_appln_cbk_handler(int64_t cmdcode,
     unified_cli_data->tlv_stack = (Stack_t *)get_new_stack();
     unified_cli_data->enable_or_disable = enable_or_disable;
 
+    /* The job needs its own copy of the TLVs, also when it is synchronous : if it
+     * does not finish in time, the CLI moves on and reuses/frees the originals
+     * while the job is still to run */
+    for (i = 0; i <= tlv_stack->top; i++) {
+
+        tlv = (tlv_struct_t *)calloc(1, sizeof(tlv_struct_t));
+        memcpy(tlv, tlv_stack->slot[i], sizeof(tlv_struct_t));
+        unified_cli_data->tlv_stack->slot[i] = tlv;
+    }
+    unified_cli_data->tlv_stack->top = tlv_stack->top;
+
 #ifndef ASYNC_MODE_DISABLED
         if (enable_or_disable == OPERATIONAL) {
 #else 
         if (true) {
 #endif 
-            for (i = 0; i <= tlv_stack->top; i++) {
-
-                unified_cli_data->tlv_stack->slot[i] = tlv_stack->slot[i];
-            }
-            unified_cli_data->tlv_stack->top = tlv_stack->top;
-
             task_create_new_job_synchronous(
                 node_get_ev_dispatcher(tlv_stack, user_flag),
                 (void *)unified_cli_data,
@@ -126,15 +125,6 @@ void task_invoke_appln_cbk_handler(int64_t cmdcode,
             }
 
         else {
-
-            for (i = 0; i <= tlv_stack->top; i++) {
-
-                tlv = (tlv_struct_t *)calloc(1, sizeof(tlv_struct_t));
-                memcpy(tlv, tlv_stack->slot[i], sizeof(tlv_struct_t));
-                unified_cli_data->tlv_stack->slot[i] = tlv;
-            }
-
-            unified_cli_data->tlv_stack->top = tlv_stack->top;
 
             task_create_new_job(
                 node_get_ev_dispatcher(tlv_stack, user_flag),

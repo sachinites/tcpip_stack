@@ -47,6 +47,7 @@
 #include "../Layer3/Gre/gre-fwd.h"
 #include "../Layer3/SRv6/srv6-endpoint.h"
 #include "../Layer2/switching/mac_table.h"
+#include "../flows/dp_flow.h"
 
 typedef int (*SendPacketOut_fptr)(
             dp_ctx_t *, 
@@ -258,7 +259,19 @@ SendPacketOutSwitchport(dp_ctx_t *dp_ctx, dp_intf_t *Intf, struct rte_mbuf *mbuf
 
     case DP_LAN_ACCESS_MODE:
     {
-        uint16_t intf_vlan_id = Intf->vlan_intf->vlan_id;
+        /* Read once, dp_ev_dis may unbind the vlan at any time */
+        dp_intf_t *access_vlan_intf = 
+            __atomic_load_n(&Intf->vlan_intf, __ATOMIC_ACQUIRE);
+
+        if (!access_vlan_intf)
+        {
+            pkt_tracer(mbuf, dp_ctx->dptr, DL2SW_DET | DERR, 
+                "Pkt %s Dropped : Reason : Access port %s is not bound to a vlan\n", 
+                pkt_mbuf_str(mbuf), Intf->if_name);
+            return 0;
+        }
+
+        uint16_t intf_vlan_id = access_vlan_intf->vlan_id;
 
         /*Case 1 : If interface is operating in ACCESS mode, but
          not in any vlan, and pkt is also untagged, then simply
@@ -499,8 +512,12 @@ dp_xmit_ingress_bd_intf(dp_ctx_t *dp_ctx, struct rte_mbuf *mbuf)
     if (!ingress)
         return NULL;
 
-    if (ingress->if_type == DP_INTF_TYPE_AC && ingress->bd_intf)
-        return ingress->bd_intf;
+    if (ingress->if_type == DP_INTF_TYPE_AC) {
+        /* Read once, dp_ev_dis may remove the AC from its BD at any time */
+        dp_intf_t *bd_intf = DP_INTF_PTR_LOAD(ingress->bd_intf);
+        if (bd_intf)
+            return bd_intf;
+    }
 
     if (ingress->if_type == DP_INTF_TYPE_BD)
         return ingress;
@@ -595,8 +612,8 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
     }
 
     if (!recvd_on_overlay && recv_intf) {
-        assert (recv_intf->ac_intf);
-        recv_intf = recv_intf->ac_intf;
+        /* NULL if the AC has just been deleted, the packet is dropped below */
+        recv_intf = DP_INTF_PTR_LOAD(recv_intf->ac_intf);
     }
 
     if (!recv_intf) {
@@ -651,8 +668,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
             }
 
             /* ARP Learning */
-            arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table,
-                                              arp_hdr_in, recv_intf);
+            arp_learn_from_arp_pkt(dp_ctx, vrf, arp_hdr_in, recv_intf);
 
             /* If Dst ip == My ip → drop (do not reply over overlay broadcasts) */
             if (bd_intf->ip_addr && arp_dst_ip == bd_intf->ip_addr) {
@@ -691,8 +707,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
             }
 
             /* ARP learning */
-            arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table,
-                                              arp_hdr_in, recv_intf);
+            arp_learn_from_arp_pkt(dp_ctx, vrf, arp_hdr_in, recv_intf);
 
             /* If Dst ip == My ip → Reply with ARP reply */
             if (bd_intf->ip_addr && arp_dst_ip == bd_intf->ip_addr) {
@@ -739,9 +754,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                     mac_address_compare (dp_ctx->anycast_gw_mac.mac, arp_hdr_in->dst_mac.mac)) {
                     
                     /* ARP Learning*/
-                    arp_table_update_from_arp_pkt(dp_ctx, 
-                                              vrf, vrf->arp_table,
-                                              arp_hdr_in, recv_intf);  
+                    arp_learn_from_arp_pkt(dp_ctx, vrf, arp_hdr_in, recv_intf);
 
                     pkt_tracer(mbuf, dp_ctx->dptr, DARP | DFLOW,
                         "BDRmac BD %s : Recvd ARP Reply for Self, Pkt Dropped\n",
@@ -796,8 +809,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                     mac_address_compare (dp_ctx->anycast_gw_mac.mac, arp_hdr_in->dst_mac.mac)) {
 
                     /* ARP Learning */
-                    arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table,
-                                              arp_hdr_in, recv_intf);
+                    arp_learn_from_arp_pkt(dp_ctx, vrf, arp_hdr_in, recv_intf);
 
                     return 0;
                 }
@@ -814,8 +826,7 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
                     ip_ntop(bd_intf->ip_addr, (c_string)ip_addr_str));
                 
                 /* ARP Learning */
-                arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table,
-                                              arp_hdr_in, recv_intf);
+                arp_learn_from_arp_pkt(dp_ctx, vrf, arp_hdr_in, recv_intf);
                 intf->recvd_pkt_dropped++;
                 return 0;
             }
@@ -946,10 +957,17 @@ RmacInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
     vlan_intf = (ctx < DP_MAX_INTF) ? dp_ctx->intf_table[ctx] : NULL;
     if (!vlan_intf || vlan_intf->if_type != DP_INTF_TYPE_VLAN) {
         vlan_intf = dp_look_up_interface_by_vlan_id(
-                        dp_ctx->dp_vlan_intf_ht,
+                        dp_ctx,
                         (uint16_t)GET_802_1Q_VLAN_ID(vlan_8021q_hdr));
     }
-    assert(vlan_intf);
+    if (!vlan_intf) {
+        /* The vlan interface has just been deleted */
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DERR,
+            "Pkt:%s Intf:%s : No interface for vlan %u, dropping\n",
+            pkt_mbuf_str(mbuf), intf->if_name, GET_802_1Q_VLAN_ID(vlan_8021q_hdr));
+        intf->xmit_pkt_dropped++;
+        return 0;
+    }
     /* Validate that we are processing right pkt */
     assert (GET_802_1Q_VLAN_ID(vlan_8021q_hdr) == vlan_intf->vlan_id);
     
@@ -965,8 +983,7 @@ RmacInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
             // Action : Over hear and populate ARP cache , goto Case 2
         if (ntohs(arp_hdr_in->op_code) == ARP_BROAD_REQ) {
 
-            arp_table_update_from_arp_pkt(dp_ctx, vrf, vrf->arp_table,
-                                            arp_hdr_in, vlan_intf);
+            arp_learn_from_arp_pkt(dp_ctx, vrf, arp_hdr_in, vlan_intf);
 
             /* Case 2 : Rmac Interface has recvd ARP B pkt requesting IP for Rmac interface*/
                 // Action : Rmac reply with ARP reply        
@@ -1022,13 +1039,7 @@ RmacInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
                 mac_address_compare((unsigned char *)dp_ctx->anycast_gw_mac.mac, 
                                     (unsigned char *)arp_hdr_in->dst_mac.mac))
             {
-                /* ARP tabele/mac table should be populated synchrnously if populated from
-                    data*/
-                arp_table_update_from_arp_pkt(dp_ctx,
-                                                vrf,
-                                                vrf->arp_table,
-                                                (arp_hdr_t *)GET_ETHERNET_HDR_PAYLOAD((ethernet_hdr_t *)vlan_eth_hdr),
-                                                vlan_intf);
+                arp_learn_from_arp_pkt(dp_ctx, vrf, arp_hdr_in, vlan_intf);
             }
             else
             {
@@ -1153,9 +1164,8 @@ VlanFloodInterface_SendPacketOut(
     assert (vlan_8021q_hdr);
     uint16_t vlan_id = (uint16_t)TCI_VID(vlan_8021q_hdr->tci);
 
-    /* ToDo : Abhishek : Get rid of this look up in DP */
     dp_intf_t *vlan_intf  = dp_look_up_interface_by_vlan_id (
-                            dp_ctx->dp_vlan_intf_ht, vlan_id); // This lookup forcing me to have an array of dp_intf_t indexed by vlan id
+                            dp_ctx, vlan_id);
 
     if (!vlan_intf) return -1;
 
@@ -1466,10 +1476,20 @@ dp_pkt_entry_point(dp_ctx_t *dp_ctx,
         return;
     }
 
-    if (interface->ac_intf) {
+    /* Frame is going to be switched. The flow is keyed by the frame as received, so do it
+        before the vlan tag is added or removed */
+    dp_intf_t *ac_intf = DP_INTF_PTR_LOAD(interface->ac_intf);
 
-        pkt_mbuf_set_ingress_intf(mbuf, interface->ac_intf);
-        bd_ac_recv_pkt(dp_ctx, interface->ac_intf, mbuf);
+    if (ac_intf ||
+            (interface->switchport && interface->l2_mode != DP_LAN_MODE_NONE)) {
+
+        dp_intf_send_l2_flow_creation_request(dp_ctx, interface, mbuf);
+    }
+
+    if (ac_intf) {
+
+        pkt_mbuf_set_ingress_intf(mbuf, ac_intf);
+        bd_ac_recv_pkt(dp_ctx, ac_intf, mbuf);
         return;
     }
 

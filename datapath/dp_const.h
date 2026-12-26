@@ -14,6 +14,10 @@
  * during this window. */
 #define DP_INTF_DELETE_GRACE_MS  3000   /* 3 seconds */
 
+/* Same for a VRF. Longer than DP_INTF_DELETE_GRACE_MS : the interfaces deleted
+ * before the VRF still use its ARP table when they are freed. */
+#define DP_VRF_DELETE_GRACE_MS   4000   /* 4 seconds */
+
 /* Allocate 10k , increase it as per your FIB scale and
     system HUGE-PAGE memory size. This number do not represent
     max number of routes FIB can hold, but total number of nodes
