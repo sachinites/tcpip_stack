@@ -30,7 +30,7 @@
 #include <rte_ethdev.h>
 #include <assert.h>
 #include "dp_uapi.h"
-#include "flows/flow_mgr.h"
+#include "flows/dp_flow_mgr.h"
 #include "../libs/pkt-block/pkt_mbuf.h"
 #include "../libs/Numa/Numa.h"
 

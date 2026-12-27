@@ -48,7 +48,6 @@
 #include "../Layer3/Gre/gre-fwd.h"
 #include "../Layer3/SRv6/srv6-endpoint.h"
 #include "../Layer2/switching/mac_table.h"
-#include "../flows/dp_flow.h"
 
 typedef int (*SendPacketOut_fptr)(
             dp_ctx_t *, 
@@ -1007,6 +1006,7 @@ RmacInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
                                                 (pkt_size_t)sizeof(arp_hdr_t);
 
                 struct rte_mbuf *mbuf2 = dp_pkt_mbuf_get_new(dp_ctx, arp_reply_pkt_size);
+                pkt_mbuf_set_flags(mbuf2, PKT_MBUF_F_LOCAL_PKT);
                 vlan_ethernet_hdr_t *vlan_ethernet_hdr_reply =
                         (vlan_ethernet_hdr_t *)pkt_mbuf_get_pkt(mbuf2, 0);
                 
@@ -1489,15 +1489,7 @@ dp_pkt_entry_point(dp_ctx_t *dp_ctx,
         return;
     }
 
-    /* Frame is going to be switched. The flow is keyed by the frame as received, so do it
-        before the vlan tag is added or removed */
     dp_intf_t *ac_intf = DP_INTF_PTR_LOAD(interface->ac_intf);
-
-    if (ac_intf ||
-            (interface->switchport && interface->l2_mode != DP_LAN_MODE_NONE)) {
-
-        dp_intf_send_l2_flow_creation_request(dp_ctx, interface, mbuf);
-    }
 
     if (ac_intf) {
 
@@ -1937,7 +1929,7 @@ Linux_dpdk_build_cpu_port_map(dp_ctx_t *dp_ctx, uint8_t *map_count_out) {
         if (dp_intf->if_type != DP_INTF_TYPE_PHY)
             continue;
 
-        uint8_t port_numa = system_port_get_numa_node(dp_intf->port_id);
+        uint8_t port_numa = system_port_get_numa_node(dp_intf_get_dpdk_port_id(dp_intf));
         if (port_numa >= numa_count) continue;
 
         numa_cpu_info_t *ni = &numa_info[port_numa];
@@ -2024,6 +2016,8 @@ dpdk_dp_pkt_entry_thread_function(void *arg){
                     /* Fresh ingress: drop any stale priv from a recycled mbuf. */
                     pkt_mbuf_set_pkt_id(mbuf, 0);
                     pkt_mbuf_clear_ingress_intf(mbuf);
+                    pkt_mbuf_clear_flags(mbuf);
+                    pkt_mbuf_set_flags(mbuf, PKT_MBUF_F_RECORD_DP_PROCESSING);
                     dp_pkt_entry_point (dp_intf->dp_ctx, dp_intf->vrf, dp_intf, mbuf, 0);
                     pkt_mbuf_dereference(mbuf);
                 }

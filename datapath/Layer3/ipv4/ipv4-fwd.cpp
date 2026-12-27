@@ -20,6 +20,7 @@
 #include "../../Interface/dp_intf_log.h"
 #include "../../Interface/dp_intf_store.h"
 #include "../ping.h"
+#include "../../flows/dp_flow_ips.h"
 
 extern int cprintf (const char* format, ...) ;
                              
@@ -105,6 +106,10 @@ layer3_ip_route_pkt(dp_ctx_t *dp_ctx,
      * packet buffer, invalidating the pointer cached before the hook call. */
     ip_hdr = (ip_hdr_t *)pkt_mbuf_get_ip_hdr(mbuf);
 
+    /* Request the L3 flow before the pkt is routed. interface is NULL for the pkts which this
+        router sends itself, they have no flow */
+    dp_wkr_th_send_flow_creation_request(dp_ctx, interface, mbuf);
+
     cmn_prefix_t prefix;
     cmn_prefix_initialize_v4(&prefix, ntohl(ip_hdr->dst_ip), 32);
     
@@ -182,6 +187,7 @@ layer3_ip_route_pkt(dp_ctx_t *dp_ctx,
                                                 sizeof(ip_hdr_t) + icmp_size);
 
                         pkt_mbuf_update_new_hdr_type(reply, IP_PROTO_IP_IN_IP);
+                        pkt_mbuf_set_flags(reply, PKT_MBUF_F_LOCAL_PKT);
 
                         ip_hdr_t *rip = (ip_hdr_t *)pkt_mbuf_get_ip_hdr(reply);
                         initialize_ip_hdr(rip);

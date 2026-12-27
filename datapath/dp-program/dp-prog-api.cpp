@@ -40,8 +40,6 @@
 #include "../FIB/fib.h"
 #include "../FIB/fib_route.h"
 
-#include "../flows/flow_mgr.h"
-
 extern void
 dp_uapi_trace_dp_msg ( dp_ctx_t *dp_ctx, dp_msg_t *dp_msg);
 
@@ -51,9 +49,8 @@ dp_handle_ping_request (dp_ctx_t *dp_ctx, ping_ctx_t *pctx);
 extern inline void
 fib_set_nh_idx( uint64_t *p, uint32_t inhidx, uint32_t nhidx);
 
-extern void 
-dp_flow_mgr_recv_flow_msg (
-        dp_ctx_t *dp_ctx,   dp_msg_t *dp_msg);
+extern void
+dp_flow_mgr_instantiate_flow (dp_ctx_t *dp_ctx, dp_msg_t *dp_msg);
 
 static inline bool 
 dp_bitmap_at(uint8_t *bit_array, uint16_t index) {
@@ -102,7 +99,6 @@ dp_bd_mac_table_clear(dp_ctx_t *dp_ctx, uint32_t bd_ifindex)
         return;
 
     __atomic_store_n(&bd_intf->mac_table, new_table, __ATOMIC_RELEASE);
-    dp_flow_mgr_revalidate_l2_flows(dp_ctx, NULL);
     mac_table_schedule_gc(dp_ctx, old_table);
 
     tracer(dp_ctx->dptr, DL2SW,
@@ -293,6 +289,7 @@ np_recv_cp_pkt_block(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg)
         pkt_info->pkt, pkt_info->pkt_size);
     
     pkt_mbuf_update_new_hdr_type(mbuf, (gen_proto_id_t)pkt_info->lead_proto);
+    pkt_mbuf_set_flags(mbuf, PKT_MBUF_F_LOCAL_PKT);
     
     switch (dp_msg->opr_type)
     {
@@ -525,7 +522,6 @@ dp_vrf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
                     dp_intf_t *intf = dp_ctx->intf_table[msg->ifindex];
                     assert (intf && vrf);
                     assert (!intf->vrf);
-                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     intf->vrf = vrf;
                     tracer (dp_ctx->dptr, DCONF, 
                         "Interface if_name=%s bound to VRF %s, %p\n", intf->if_name, vrf->vrf_name, intf);
@@ -537,7 +533,6 @@ dp_vrf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
                     dp_intf_t *intf = dp_ctx->intf_table[msg->ifindex];
                     assert(intf && vrf);
                     assert(intf->vrf && (intf->vrf == vrf));
-                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     intf->vrf = NULL;
                     dp_vrf_purge_intf_arp_entries(dp_ctx, vrf, intf);
                     tracer (dp_ctx->dptr, DCONF, 
@@ -808,7 +803,6 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                     tracer(dp_ctx->dptr, DCONF, 
                         "Setting switchport on if_name=%s to %d\n",
                         intf->if_name, sw_status->enable ? 1 : 0);
-                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     intf->switchport = sw_status->enable;
                 }
                 break;
@@ -860,7 +854,6 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                     } DP_FOR_ALL_INTF_END;
 
                     if (!vlan_grp_bind->add) {
-                     dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                      intf->l2_mode = DP_LAN_MODE_NONE;   
                     }
 
@@ -934,7 +927,6 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
                 case CP2DP_CODE_INTF_ACCESS_MODE:
                 {
                     dp_intf_boolean_property_t *bool_msg = (dp_intf_boolean_property_t *)(msg +1);
-                    dp_flow_mgr_delete_intf_flows (dp_ctx, intf);
                     if (bool_msg->enable) {
                         intf->l2_mode = DP_LAN_ACCESS_MODE;
                     } else {
@@ -1320,6 +1312,30 @@ dp_arp_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg)
     cp2dp_msg_free(dp_msg);
 }
 
+void
+dp_flow_mgr_recv_flow_msg (dp_ctx_t *dp_ctx, dp_msg_t *dp_msg) {
+
+    switch (dp_msg->opr_type) {
+
+        case DP_CREATE:
+            dp_flow_mgr_instantiate_flow (dp_ctx, dp_msg);
+            break;
+
+        case DP_DEL:
+         
+            break;
+
+        case DP_UPDATE:
+     
+            break;
+
+        default:
+            break;
+    }
+
+    cp2dp_msg_free(dp_msg);
+}
+
 void 
 cp2dp_task_handler  (event_dispatcher_t *ev_dis,  void *arg, uint32_t arg_size) {
 
@@ -1356,6 +1372,7 @@ cp2dp_task_handler  (event_dispatcher_t *ev_dis,  void *arg, uint32_t arg_size) 
             break;
         case FLOW_UPDATES:
             dp_flow_mgr_recv_flow_msg (dp_ctx,  dp_msg);
+            break;
             break;
         default:
             break;

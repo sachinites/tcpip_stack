@@ -20,7 +20,6 @@
 #include "../../dp-program/dp-prog-struct.h"
 #include "../../Layer3/layer3.h"
 #include "../../Layer3/ipv6/ipv6-fwd.h"
-#include "../../flows/flow_mgp_ipc.h"
 #include "../../dp_const.h"
 #include "../../../libs/libtimer/WheelTimer.h"
 
@@ -805,8 +804,6 @@ mac_fwd_object_dereference (dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj)
 
 
     assert(avltree_remove(&fwd_obj->glue, dp_ctx->l2_fwd_obj_tree[fwd_obj->fwd_type]));
-    /* Flows using this object are now stale */
-    dp_flow_mgr_ipc_send_l2_nh_del(dp_ctx, fwd_obj->idx);
     mac_fwd_object_schedule_gc(dp_ctx, fwd_obj);
 }
 

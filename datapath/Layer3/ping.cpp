@@ -55,6 +55,9 @@ ping_send4 (void *_pctx)
                         sizeof (icmp_hdr_t) +
                         PING_PAYLOAD_LEN);
 
+        /* Set PKT_MBUF_F_LOCAL_PKT flag on the mbuf */
+        pkt_mbuf_set_flags(mbuf, PKT_MBUF_F_LOCAL_PKT);
+
         ip_hdr_t *ip_hdr  = (ip_hdr_t *)pkt_mbuf_get_pkt (mbuf, &ps);
 
         /* Prepare IPv4 header and send using dp_send_ip_data */

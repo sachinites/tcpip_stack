@@ -12,7 +12,6 @@
 #include "../../libs/Tracer/tracer.h"
 #include "../../libs/common/cmn_prefix.h"
 #include "../../libs/LinuxMemoryManager/uapi_mm.h"
-#include "../flows/flow_mgr.h"
 #include "../dp_const.h"
 
 inline void 
@@ -189,9 +188,6 @@ fib_add_route (dp_ctx_t *dp_ctx,
             /* Add route to linkedlist as well */
             init_glthread(&route->glue);
             Fglthread_add_last(&fib->u.rts.rt_lst_head, &route->glue);
-
-            /* Flows may have been using a less specific route */
-            dp_flow_mgr_revalidate_l3_flows(dp_ctx, prefix);
 
             tracer (dp_ctx->dptr, DFIB_DET, 
                 "FIB[%s] : Route %s : New route created and installed, Nexthop : %s(%u)\n", 
@@ -454,8 +450,6 @@ fib_del_route (dp_ctx_t *dp_ctx,
             fib_route_schedule_gc(dp_ctx, route);
         }
 
-        /* The nexthop, or the route, is not used anymore for these destinations */
-        dp_flow_mgr_revalidate_l3_flows(dp_ctx, prefix);
         
     } else if (prefix->afi == AF_LABEL) {
         

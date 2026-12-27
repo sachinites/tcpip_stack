@@ -23,7 +23,6 @@
 #include "../../Layer2/l2fwd/ipv4-l2fwd.h"
 #include "../../dp_const.h"
 #include "../../Vrfs/dp_vrf.h"
-#include "../../flows/flow_mgr.h"
 #include "../../../libs/libtimer/WheelTimer.h"
 
 extern bool
@@ -167,7 +166,6 @@ bd_ac_create (dp_ctx_t *dp_ctx, uint32_t ifindex ) {
     /* Look up the underlying physical interface */
     ac->underlying_intf = dp_ctx->intf_table[ifindex];
     assert (ac->underlying_intf);
-    dp_flow_mgr_delete_intf_flows (dp_ctx, ac->underlying_intf);
     ac->dp_ctx = dp_ctx;
     /* Last, the AC is visible to the packet threads from now on */
     DP_INTF_PTR_STORE(ac->underlying_intf->ac_intf, ac);
@@ -203,6 +201,9 @@ bd_has_ac_member (dp_intf_t *bd_intf, uint32_t ifindex) {
     return false;
 }
 
+extern void
+dp_flow_destroy_rate_limit_caches (dp_intf_t *dp_intf);
+
 static void
 bd_ac_delete_timer_cbk (event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size)
 {
@@ -211,6 +212,8 @@ bd_ac_delete_timer_cbk (event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size
 
     dp_intf_t *ac = (dp_intf_t *)arg;
 
+    /* An AC is not deleted with dp_delete_interface() */
+    dp_flow_destroy_rate_limit_caches(ac);
     dp_check_and_free_interface(ac);
 }
 
@@ -266,7 +269,6 @@ bd_del_ac (dp_intf_t *bd_intf, uint32_t ac_ifindex) {
     DP_INTF_PTR_STORE(ac->bd_intf, NULL);
 
     /* Break the link between AC and underlying physical interface */
-    dp_flow_mgr_delete_intf_flows (bd_intf->dp_ctx, ac->underlying_intf);
     DP_INTF_PTR_STORE(ac->underlying_intf->ac_intf, NULL);
     DP_INTF_PTR_STORE(ac->underlying_intf, NULL);
 
@@ -281,8 +283,6 @@ bd_del_ac (dp_intf_t *bd_intf, uint32_t ac_ifindex) {
 void 
 bd_ac_configure_8021q_tag (dp_intf_t *ac, uint16_t tag) {
     
-    /* Flows of an AC are owned by the underlying interface */
-    dp_flow_mgr_delete_intf_flows (ac->dp_ctx, ac->underlying_intf);
     ac->encap_8021q_tag = tag;
 }
 
@@ -393,6 +393,7 @@ bd_process_arp_with_arp_supp_cache
         dp_ctx,
         (uint16_t)(sizeof(ethernet_hdr_t) + sizeof(arp_hdr_t) + ETH_FCS_SIZE));
     pkt_mbuf_update_new_hdr_type(reply_mbuf, ETHERNET_HEADER);
+    pkt_mbuf_set_flags(reply_mbuf, PKT_MBUF_F_LOCAL_PKT);
     eth_reply = (ethernet_hdr_t *)pkt_mbuf_get_pkt(reply_mbuf, 0);
 
     l2_prepare_arp_reply_msg(eth_reply,

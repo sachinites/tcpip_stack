@@ -17,7 +17,7 @@
 #include "../classifier/pkt_classifier.h"
 #include "../dp_const.h"
 #include "../dp_uapi.h"
-#include "../flows/flow_mgr.h"
+#include "../flows/dp_flow_mgr.h"
 #include "../Layer2/bridge-domain/arp_sup_cache.h"
 #include "../../libs/libtimer/WheelTimer.h"
 
@@ -29,6 +29,10 @@ extern void
 arp_entry_delete_by_interface(dp_ctx_t *dp_ctx,
                                arp_table_t *arp_table,
                                dp_intf_t *intf);
+extern void
+dp_flow_init_rate_limit_caches (dp_intf_t *dp_intf);
+extern void
+dp_flow_destroy_rate_limit_caches (dp_intf_t *dp_intf);
 
 void
 dp_insert_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf) {
@@ -117,7 +121,7 @@ dp_delete_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf) {
 
     dp_intf_de_init_logging (intf);
 
-    dp_flow_mgr_destroy_intf_flows (dp_ctx, intf);
+    dp_flow_destroy_rate_limit_caches (intf);
 
     if (intf->vrf)
         arp_entry_delete_by_interface(dp_ctx, intf->vrf->arp_table, intf);
@@ -180,6 +184,7 @@ dp_create_interface (uint32_t port_id, uint32_t iftype,
     intf->vni_id = 0;
     intf->l2_mode = DP_LAN_MODE_NONE;
     intf->is_up = false;
+    dp_flow_init_rate_limit_caches (intf);
     intf->log_info.all = true;
     intf->log_info.recv = true;
     intf->log_info.send = true;
@@ -202,8 +207,6 @@ dp_vlan_bind_port (dp_intf_t *vlan_intf, dp_intf_t *intf, DP_IntfL2Mode l2_mode)
     dp_intf_t *mport;
 
     assert (intf->switchport);
-
-    dp_flow_mgr_delete_intf_flows (intf->dp_ctx, intf);
 
     if (l2_mode == DP_LAN_ACCESS_MODE) {
 
@@ -248,8 +251,6 @@ dp_vlan_unbind_port (dp_intf_t *vlan_intf,
     int i;
 
     assert (intf->switchport);
-
-    dp_flow_mgr_delete_intf_flows (intf->dp_ctx, intf);
 
     /* In access mode, clear the vlan_intf pointer */
     if (l2_mode == DP_LAN_ACCESS_MODE) {

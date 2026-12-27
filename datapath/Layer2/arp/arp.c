@@ -84,6 +84,7 @@ send_arp_broadcast_request(dp_ctx_t *dp_ctx,
         dp_ctx,
         (vlan_id ? sizeof(vlan_ethernet_hdr_t) : sizeof(ethernet_hdr_t))
         + sizeof(arp_hdr_t) + ETH_FCS_SIZE);
+    pkt_mbuf_set_flags(mbuf, PKT_MBUF_F_LOCAL_PKT);
 
     ethernet_hdr_t *eth = (ethernet_hdr_t *)pkt_mbuf_get_pkt(mbuf, &pkt_size);
 
@@ -186,6 +187,7 @@ send_arp_broadcast_request_direct(dp_ctx_t *dp_ctx,
     }
 
     pkt_mbuf_assign_pkt_id(mbuf);
+    pkt_mbuf_set_flags(mbuf, PKT_MBUF_F_LOCAL_PKT);
 
     ethernet_hdr_t *eth = (ethernet_hdr_t *)pkt_mbuf_get_pkt(mbuf, &pkt_size);
 
@@ -352,6 +354,7 @@ send_arp_reply_msg(dp_ctx_t *dp_ctx,
 
     pkt_size_t total = sizeof(ethernet_hdr_t) + sizeof(arp_hdr_t) + ETH_FCS_SIZE;
     struct rte_mbuf *mbuf = dp_pkt_mbuf_get_new(dp_ctx, total);
+    pkt_mbuf_set_flags(mbuf, PKT_MBUF_F_LOCAL_PKT);
     pkt_mbuf_update_new_hdr_type(mbuf, ETHERNET_HEADER);
     ethernet_hdr_t *eth_reply = (ethernet_hdr_t *)pkt_mbuf_get_pkt(mbuf, 0);
 

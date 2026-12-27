@@ -55,14 +55,17 @@ OBJS=dp_init.o \
 	 dp-program/dp-prog-api.o \
 	 dp-program/dp_msg_tr.o \
 	 classifier/pkt_classifier.o \
-	 flows/dp_flow.o \
-	 flows/flow_cli.o \
-	 flows/flow_mgr.o \
-	 flows/flow_mgr_ipc.o \
+	 flows/dp_flow_cli.o \
+	 flows/dp_flow_fwd.o \
+	 flows/dp_flow_ips.o \
+	 flows/dp_flow_mgr.o \
+	 flows/dp_flow_rlmt.o \
 
 all: $(TARGET)
 
+# ar does not drop the objects which are not in OBJS anymore, so start afresh
 $(TARGET): $(OBJS)
+	rm -f $(TARGET)
 	$(AR) rcs $(TARGET) $(OBJS)
 
 # Pattern rule for compiling .cpp files in current directory
@@ -148,7 +151,7 @@ clean:
 	rm -f Layer3/vpnv4/*.o
 	rm -f dp-program/*.o
 	rm -f classifier/*.o
-	rm -f flows/*.o
+	rm -f flows/*.o flows/*.d
 	
 -include $(OBJS:.o=.d)
 

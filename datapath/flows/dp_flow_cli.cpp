@@ -1,5 +1,5 @@
 /*
- * flow_cli.cpp — CLI of the flow manager.
+ * dp_flow_cli.cpp — CLI of the flow manager.
  *
  *   show node <node-name> data-path flows
  *
@@ -18,14 +18,14 @@
 #include "../../libs/common/protoIds.h"
 #include "../Interface/dp_intf.h"
 #include "../dp_ctx.h"
-#include "flow_mgr.h"
+#include "dp_flow_mgr.h"
 
 extern graph_t *topo;
 
 #define CMDCODE_SHOW_DP_FLOWS   1
 
-#define FLOW_CLI_L2_ROW_FMT  "%-8s  %-16s  %-5s  %-17s  %-17s  %s\n"
-#define FLOW_CLI_L3_ROW_FMT  "%-8s  %-16s  %-21s  %-21s  %-8s  %s\n"
+#define FLOW_CLI_L2_ROW_FMT  "%-8s  %-16s  %-5s  %-9s  %-17s  %-17s  %-8s  %s\n"
+#define FLOW_CLI_L3_ROW_FMT  "%-8s  %-16s  %-21s  %-21s  %-8s  %-8s  %s\n"
 
 static const char *
 flow_cli_intf_name(dp_ctx_t *dp_ctx, uint32_t ifindex)
@@ -47,16 +47,20 @@ flow_cli_format_endpoint(uint32_t ip_addr, uint16_t port, char *buff, size_t siz
         snprintf(buff, size, "%s", ip_str);
 }
 
+static const char *
+flow_cli_status(const flow_mgr_entry_t *flow)
+{
+    return flow->is_active ? "active" : "inactive";
+}
+
 /* One cprintf per flow, the CLI filters (include, exclude ..) work on it */
 
 static void
-flow_cli_print_l2_flow(dp_ctx_t *dp_ctx, const l2_flow_t *flow, uint32_t ifindex, void *arg)
+flow_cli_print_l2_flow(dp_ctx_t *dp_ctx, const flow_mgr_entry_t *flow)
 {
-    const l2_flow_key_t *key = &flow->flow_key;
+    const l2_flow_key_t *key = &flow->flow_key.l2_key;
     const uint8_t *src = key->src_mac, *dst = key->dst_mac;
-    char id_str[16], vlan_str[8] = "-", src_str[18], dst_str[18], nh_str[16];
-
-    (void)arg;
+    char id_str[16], vlan_str[8] = "-", type_str[8], src_str[18], dst_str[18], nh_str[16] = "-";
 
     if (key->vlan_id)
         snprintf(vlan_str, sizeof(vlan_str), "%u", key->vlan_id);
@@ -66,29 +70,30 @@ flow_cli_print_l2_flow(dp_ctx_t *dp_ctx, const l2_flow_t *flow, uint32_t ifindex
              src[0], src[1], src[2], src[3], src[4], src[5]);
     snprintf(dst_str, sizeof(dst_str), "%02x:%02x:%02x:%02x:%02x:%02x",
              dst[0], dst[1], dst[2], dst[3], dst[4], dst[5]);
-    snprintf(nh_str, sizeof(nh_str), "%u", flow->fdata.mac_nh.idx);
+    snprintf(type_str, sizeof(type_str), "0x%04x", key->eth_type);
+    if (flow->fdata.l2_data.mac_nh.idx)
+        snprintf(nh_str, sizeof(nh_str), "%u", flow->fdata.l2_data.mac_nh.idx);
 
-    cprintf(FLOW_CLI_L2_ROW_FMT, id_str, flow_cli_intf_name(dp_ctx, ifindex),
-            vlan_str, src_str, dst_str, nh_str);
+    cprintf(FLOW_CLI_L2_ROW_FMT, id_str, flow_cli_intf_name(dp_ctx, flow->ifindex),
+            vlan_str, type_str, src_str, dst_str, flow_cli_status(flow), nh_str);
 }
 
 static void
-flow_cli_print_l3_flow(dp_ctx_t *dp_ctx, const l3_flow_t *flow, uint32_t ifindex, void *arg)
+flow_cli_print_l3_flow(dp_ctx_t *dp_ctx, const flow_mgr_entry_t *flow)
 {
-    const l3_flow_key_t *key = &flow->flow_key;
-    char id_str[16], src_str[32], dst_str[32], proto_str[8], nh_str[24];
+    const l3_flow_key_t *key = &flow->flow_key.l3_key;
+    uint64_t cnhidx = flow->fdata.l3_data.nh.cnhidx;
+    char id_str[16], src_str[32], dst_str[32], proto_str[8], nh_str[24] = "-";
     const char *proto_name;
 
-    (void)arg;
-
-    switch (key->ip_protocol) {
+    switch (key->protocol) {
         case IP_PROTO_TCP:
         case IP_PROTO_UDP:
         case IP_PROTO_ICMP:
-            proto_name = proto_id_str(key->ip_protocol);
+            proto_name = proto_id_str(key->protocol);
             break;
         default:
-            snprintf(proto_str, sizeof(proto_str), "%u", key->ip_protocol);
+            snprintf(proto_str, sizeof(proto_str), "%u", key->protocol);
             proto_name = proto_str;
             break;
     }
@@ -98,12 +103,35 @@ flow_cli_print_l3_flow(dp_ctx_t *dp_ctx, const l3_flow_t *flow, uint32_t ifindex
     flow_cli_format_endpoint(key->dst_ip, key->dst_port, dst_str, sizeof(dst_str));
 
     /* cnhidx is made of the indirect and the direct nexthop index */
-    snprintf(nh_str, sizeof(nh_str), "%u:%u",
-             (uint32_t)(flow->fdata.nh.cnhidx >> 32),
-             (uint32_t)flow->fdata.nh.cnhidx);
+    if (cnhidx)
+        snprintf(nh_str, sizeof(nh_str), "%u:%u",
+                 (uint32_t)(cnhidx >> 32), (uint32_t)cnhidx);
 
-    cprintf(FLOW_CLI_L3_ROW_FMT, id_str, flow_cli_intf_name(dp_ctx, ifindex),
-            src_str, dst_str, proto_name, nh_str);
+    cprintf(FLOW_CLI_L3_ROW_FMT, id_str, flow_cli_intf_name(dp_ctx, flow->ifindex),
+            src_str, dst_str, proto_name, flow_cli_status(flow), nh_str);
+}
+
+/* Print the flows in the order of ifindex. Returns the number of flows */
+static uint32_t
+flow_cli_print_flows(dp_ctx_t *dp_ctx, dp_flow_type_t flow_type)
+{
+    avltree_node_t *node;
+    uint32_t count = 0;
+
+    ITERATE_AVL_TREE_BEGIN(&dp_ctx->flow_mgr->gflow_db_keyed_by_ifindex[flow_type], node) {
+
+        const flow_mgr_entry_t *flow =
+            avltree_container_of(node, flow_mgr_entry_t, ifindex_node);
+
+        if (flow_type == DP_FLOW_TYPE_L2)
+            flow_cli_print_l2_flow(dp_ctx, flow);
+        else
+            flow_cli_print_l3_flow(dp_ctx, flow);
+        count++;
+
+    } ITERATE_AVL_TREE_END;
+
+    return count;
 }
 
 static int
@@ -130,16 +158,14 @@ flow_cli_show_handler(int64_t cmdcode, Stack_t *tlv_stack, op_mode enable_or_dis
 
             cprintf("\n");
             cprintf(FLOW_CLI_L2_ROW_FMT, "Flow ID", "Interface", "VLAN",
-                    "Source MAC", "Destination MAC", "L2 NH ID");
-            count = dp_flow_mgr_for_each_l2_flow(node->dp_ctx,
-                                                 flow_cli_print_l2_flow, NULL);
+                    "EtherType", "Source MAC", "Destination MAC", "Status", "L2 NH ID");
+            count = flow_cli_print_flows(node->dp_ctx, DP_FLOW_TYPE_L2);
             cprintf("Total L2 flows : %u\n", count);
 
             cprintf("\n");
             cprintf(FLOW_CLI_L3_ROW_FMT, "Flow ID", "Interface", "Source",
-                    "Destination", "Protocol", "L3 NH ID (inh:nh)");
-            count = dp_flow_mgr_for_each_l3_flow(node->dp_ctx,
-                                                 flow_cli_print_l3_flow, NULL);
+                    "Destination", "Protocol", "Status", "L3 NH ID (inh:nh)");
+            count = flow_cli_print_flows(node->dp_ctx, DP_FLOW_TYPE_L3);
             cprintf("Total L3 flows : %u\n", count);
             break;
         }

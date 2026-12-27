@@ -32,7 +32,7 @@ typedef struct mtrie_ mtrie_t;
 typedef struct trap_rule_ trap_rule_t;
 typedef struct mac_table_ mac_table_t;
 typedef struct pkt_q_ pkt_q_t;
-typedef struct lflow_db_ lflow_db_t;
+typedef struct flow_mgr_ flow_mgr_t;
 
 /* For the links between interfaces (ac_intf, bd_intf, underlying_intf, mports ...).
  * dp_ev_dis may change or clear them at any time, so packet threads must load a link
@@ -138,8 +138,11 @@ typedef struct dp_intf_ {
 
     /* Flows of the pkts received on this interface. L2 flows exist on L2 ports,
         L3 flows on L3 interfaces (routed port, SVI, BD) */
-    struct rte_hash *l2_flow_db;
-    struct rte_hash *l3_flow_db;
+    struct rte_hash *l2_rate_limit_flow_cache;
+    struct rte_hash *l2_flow_fwd_db;
+
+    struct rte_hash *l3_rate_limit_flow_cache;
+    struct rte_hash *l3_flow_fwd_db;
 
     /* Logging */
     log_t log_info;

@@ -36,7 +36,6 @@
 #include "../MacNexthop/L2FwdObject.h"
 #include "../../../dpcp_cmn.h"
 #include "../../dp_const.h"
-#include "../../flows/flow_mgr.h"
 
 extern int cprintf(const char *format, ...);
 
@@ -348,7 +347,6 @@ mac_entry_remove(dp_ctx_t *dp_ctx,
     if (dp_hash_gc_del_key(mac_table->hash, &mac_table->gc, key, NULL) >= 0) {
         if (mac_table->entry_count > 0)
             mac_table->entry_count--;
-        dp_flow_mgr_revalidate_l2_flows(dp_ctx, entry->mac.mac);
         mac_entry_schedule_gc(dp_ctx, entry);
     }
 }
@@ -987,10 +985,6 @@ mac_table_entry_attach_fwd(dp_ctx_t *dp_ctx,
     /* The list has its own reference */
     mac_fwd_object_dereference(dp_ctx, fwd_obj);
 
-    /* Flows to this MAC may have been using a nexthop which is gone */
-    if (n_replaced)
-        dp_flow_mgr_revalidate_l2_flows(dp_ctx, mac_entry->mac.mac);
-
     return !found;
 }
 
@@ -1025,8 +1019,6 @@ mac_table_entry_detach_fwd(dp_ctx_t *dp_ctx,
     }
 
     mac_table_entry_publish_oifs(dp_ctx, mac_entry, new_list);
-    /* Flows to this MAC may have been using fwd_obj */
-    dp_flow_mgr_revalidate_l2_flows(dp_ctx, mac_entry->mac.mac);
     return true;
 }
 

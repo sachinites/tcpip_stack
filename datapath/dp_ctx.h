@@ -116,9 +116,6 @@ typedef struct dp_ctx_ {
     /* Array of mempool buffer, indexed by Numa Node IDs*/
     struct rte_mempool **mbuf_pools;
 
-    /* flow_mgr */
-    flow_mgr_t *flow_mgr;
-
     /* ARP Suppression Caches, Keyed by BD-ID, its a HT of HT*/
     hashtable_t *evpn_arp_suppression_cache_db;
 
@@ -136,6 +133,8 @@ typedef struct dp_ctx_ {
     wheel_timer_elem_t *table_scan_timer;
     /* Same for the MAC tables, every DP_MAC_AGING_SCAN_INTERVAL_SECS */
     wheel_timer_elem_t *mac_aging_timer;
+    /* Flow Mgr per DP*/
+    flow_mgr_t *flow_mgr;
 
     /* Unlinked objects waiting to be freed */
     dp_defer_free_q_t defer_free_q;

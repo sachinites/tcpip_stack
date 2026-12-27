@@ -57,6 +57,8 @@ cp2dp_xmit_pkt(node_t *node, cp_pkt_block_t *pkt_block, Interface *xmit_interfac
 {
 
     struct rte_mbuf *mbuf = cp2dp_convert_pkt_block (node->dp_ctx, pkt_block);
+    /* DP must not create flows for control plane generated pkts */
+    pkt_mbuf_set_flags(mbuf, PKT_MBUF_F_LOCAL_PKT);
     dp_uapi_xmit_pkt(node->dp_ctx, xmit_interface->ifindex, mbuf);
     pkt_mbuf_dereference(mbuf);
 }

@@ -48,6 +48,7 @@
 #include "../../dp_uapi.h"
 #include "../../classifier/pkt_classifier.h"
 #include "../MacNexthop/L2FwdObject.h"
+#include "../../flows/dp_flow_ips.h"
 
 extern void
 dp_promote_pkt_to_layer3(dp_ctx_t *dp_ctx,
@@ -196,6 +197,25 @@ l2_switch_flood_unknown_unicast(dp_ctx_t *dp_ctx,
     mac_table_entry_xmit_frame (dp_ctx, mac_flood_entry, mbuf);
 }
 
+/* L2 flows are only for frames received on a L2 port or AC. Frames which this router sends
+    itself, or routes into a vlan / BD, come from the RMAC, BD RMAC or vlan interface. These
+    are shared by all worker threads, unlike their rate limit cache which has no lock */
+static bool
+l2_switch_is_flow_eligible (const dp_intf_t *recv_intf)
+{
+    if (!recv_intf)
+        return false;
+
+    switch (recv_intf->if_type) {
+        case DP_INTF_TYPE_RMAC:
+        case DP_INTF_TYPE_BD_RMAC:
+        case DP_INTF_TYPE_VLAN:
+            return false;
+        default:
+            return true;
+    }
+}
+
 /* Return true if the pkt is unicast-ed */
 bool
 l2_switch_forward_frame(
@@ -216,6 +236,12 @@ l2_switch_forward_frame(
     mac_table_entry_t *mac_table_entry = NULL;
     vlan_8021q_hdr_t *vlan_8021q_hdr = NULL;
     
+    /* Request the L2 flow before the frame is switched. Nothing is sent to the flow mgr if
+        the flow is in the rate limit cache of recv_intf already */
+    if (l2_switch_is_flow_eligible (recv_intf)) {
+        dp_wkr_th_send_flow_creation_request (dp_ctx, recv_intf, mbuf);
+    }
+
     /* For BD, recv_intf is BD intf, while AC is hidden in pkt pvt data*/
     bool bd_processing = (vlan_bd_intf && (vlan_bd_intf->if_type == DP_INTF_TYPE_BD)) ;
 

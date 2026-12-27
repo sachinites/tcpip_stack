@@ -85,6 +85,15 @@ pkt_mbuf_clone(struct rte_mempool *mbuf_pool, struct rte_mbuf *mbuf)
         memcpy(rte_mbuf_to_priv(dup),
                rte_mbuf_to_priv(mbuf),
                sizeof(pkt_mbuf_pvt_data_t));
+
+        /* These addresses point into the buffer of the original mbuf, rebase them */
+        pkt_mbuf_pvt_data_t *dup_priv = pkt_mbuf_priv(dup);
+        if (dup_priv->base_addr) {
+            uintptr_t delta = rte_pktmbuf_mtod(dup, uintptr_t) -
+                              rte_pktmbuf_mtod(mbuf, uintptr_t);
+            dup_priv->base_addr += delta;
+            dup_priv->addr_offset_max += delta;
+        }
     }
     return dup;
 }
@@ -119,7 +128,10 @@ pkt_mbuf_shrink_left(struct rte_mbuf *mbuf, uint32_t n)
 {
     if (mbuf == NULL || n == 0) return NULL;
     if (n > UINT16_MAX) return NULL;
-    return (uint8_t *)rte_pktmbuf_adj(mbuf, (uint16_t)n);
+    uint8_t *pkt = (uint8_t *)rte_pktmbuf_adj(mbuf, (uint16_t)n);
+    /* Pkt start moved right, record how far it ever went */
+    if (pkt) pkt_mbuf_update_addr_offset_max(mbuf, (uintptr_t)pkt);
+    return pkt;
 }
 
 void
@@ -148,6 +160,11 @@ pkt_mbuf_dereference(struct rte_mbuf *mbuf)
             }
             priv->ingress_ifindex = 0;
             priv->pkt_id = 0;
+            priv->flags = 0;
+            priv->base_addr = 0;
+            priv->addr_offset_max = 0;
+            priv->dpi_max_offset = 0;
+            priv->egress_ifindex = 0;
         }
         /* rte_pktmbuf_free() expects refcnt >= 1; restore so it frees. */
         rte_mbuf_refcnt_set(mbuf, 1);
@@ -450,6 +467,27 @@ pkt_mbuf_clear_ingress_intf(struct rte_mbuf *mbuf)
 }
 
 void
+pkt_mbuf_set_flags(struct rte_mbuf *mbuf, uint16_t flags)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    if (priv) priv->flags |= flags;
+}
+
+bool
+pkt_mbuf_is_flag_set(struct rte_mbuf *mbuf, uint16_t flag)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    return priv ? (priv->flags & flag) != 0 : false;
+}
+
+void
+pkt_mbuf_clear_flags(struct rte_mbuf *mbuf)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    if (priv) priv->flags = 0;
+}
+
+void
 pkt_mbuf_set_pkt_id(struct rte_mbuf *mbuf, uint32_t pkt_id)
 {
     pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
@@ -604,4 +642,77 @@ pkt_mbuf_str(struct rte_mbuf *mbuf)
     }
 
     return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Flow related APIs                                                           */
+/* ------------------------------------------------------------------------- */
+
+void
+pkt_mbuf_set_egress_ifindex(struct rte_mbuf *mbuf, uint32_t ifindex)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    if (priv) priv->egress_ifindex = ifindex;
+}
+
+uint32_t
+pkt_mbuf_get_egress_ifindex(struct rte_mbuf *mbuf)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    return priv ? priv->egress_ifindex : 0;
+}
+
+/* Call when DP receives the mbuf. Starts the recording of header changes afresh */
+void
+pkt_mbuf_set_base_address (struct rte_mbuf *mbuf, uintptr_t base_addr)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    if (priv == NULL) return;
+    priv->base_addr = base_addr;
+    priv->addr_offset_max = base_addr;
+}
+
+uintptr_t
+pkt_mbuf_get_base_address (struct rte_mbuf *mbuf)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    return priv ? priv->base_addr : 0;
+}
+
+/* Only ever moves addr_offset_max to the right. No-op if base address is not set */
+void
+pkt_mbuf_update_addr_offset_max(struct rte_mbuf *mbuf, uintptr_t addr)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    if (priv == NULL || priv->base_addr == 0) return;
+    if (addr > priv->addr_offset_max) priv->addr_offset_max = addr;
+}
+
+uintptr_t
+pkt_mbuf_get_addr_offset_max(struct rte_mbuf *mbuf)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    return priv ? priv->addr_offset_max : 0;
+}
+
+/* Bytes from addr_offset_max onwards are the unchanged bytes of the pkt, bytes from the
+   current start of the pkt up to addr_offset_max are the new header.
+   Returns the current start of the pkt, and in *n its distance from the unchanged bytes.
+   *n = 0 means no new header bytes, i.e. pkt is untouched or was only decapsulated.
+   Returns NULL if base address was never set. */
+uint8_t *
+pkt_mbuf_get_new_hdr_bytes(struct rte_mbuf *mbuf, uint16_t *n)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_get_pvt_data(mbuf);
+    uintptr_t pkt_start;
+
+    if (n) *n = 0;
+    if (priv == NULL || priv->base_addr == 0) return NULL;
+
+    pkt_start = rte_pktmbuf_mtod(mbuf, uintptr_t);
+
+    if (n && priv->addr_offset_max > pkt_start)
+        *n = (uint16_t)(priv->addr_offset_max - pkt_start);
+
+    return (uint8_t *)pkt_start;
 }
