@@ -23,7 +23,6 @@
 #include "../../Layer2/l2fwd/ipv4-l2fwd.h"
 #include "../../dp_const.h"
 #include "../../Vrfs/dp_vrf.h"
-#include "../../flows/flow_mgr.h"
 #include "../../../libs/libtimer/WheelTimer.h"
 
 extern bool
@@ -110,7 +109,7 @@ BD_FloodPacketOut(
         return -1;
     }
 
-    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW,
+    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD,
         "Flooding the Pkt:%s in BD %s, exempt intf %s\n", 
         pkt_mbuf_str(mbuf), 
         bd_intf->if_name, exempt_ac ? exempt_ac->if_name: "Nil");
@@ -125,7 +124,7 @@ BD_FloodPacketOut(
 
         if (!ac || ac == exempt_ac) continue;
 
-        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD_DET | DFLOW_DET,
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD_DET,
             "BD:%s Flooding the pkt on AC:%s\n", bd_intf->if_name, ac->if_name);
             
         dup_mbuf = PKT_MBUF_DUP(mbuf);
@@ -134,7 +133,7 @@ BD_FloodPacketOut(
         count++;
     }
 
-    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW,
+    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD,
         "pkt %s flooded in BD %s in %u ACs\n", pkt_mbuf_str(mbuf), bd_intf->if_name, count);
 
     DP_INTF_STAT_INC(bd_intf, pkt_sent);
@@ -167,7 +166,6 @@ bd_ac_create (dp_ctx_t *dp_ctx, uint32_t ifindex ) {
     /* Look up the underlying physical interface */
     ac->underlying_intf = dp_ctx->intf_table[ifindex];
     assert (ac->underlying_intf);
-    dp_flow_mgr_delete_intf_flows (dp_ctx, ac->underlying_intf);
     ac->dp_ctx = dp_ctx;
     /* Last, the AC is visible to the packet threads from now on */
     DP_INTF_PTR_STORE(ac->underlying_intf->ac_intf, ac);
@@ -266,7 +264,6 @@ bd_del_ac (dp_intf_t *bd_intf, uint32_t ac_ifindex) {
     DP_INTF_PTR_STORE(ac->bd_intf, NULL);
 
     /* Break the link between AC and underlying physical interface */
-    dp_flow_mgr_delete_intf_flows (bd_intf->dp_ctx, ac->underlying_intf);
     DP_INTF_PTR_STORE(ac->underlying_intf->ac_intf, NULL);
     DP_INTF_PTR_STORE(ac->underlying_intf, NULL);
 
@@ -280,9 +277,7 @@ bd_del_ac (dp_intf_t *bd_intf, uint32_t ac_ifindex) {
 
 void 
 bd_ac_configure_8021q_tag (dp_intf_t *ac, uint16_t tag) {
-    
-    /* Flows of an AC are owned by the underlying interface */
-    dp_flow_mgr_delete_intf_flows (ac->dp_ctx, ac->underlying_intf);
+
     ac->encap_8021q_tag = tag;
 }
 
@@ -327,7 +322,7 @@ BD_SendPacketOut(
 
     dp_intf_t *recv_intf = pkt_mbuf_get_ingress_intf(dp_ctx, mbuf);
 
-    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW,
+    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD,
         "pkt %s Recvd on intf %s in BD %s\n", 
         pkt_mbuf_str(mbuf), recv_intf->if_name, bd_intf->if_name);
 
@@ -421,13 +416,13 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
     mac_addr_t src_mac;
     mac_addr_t dst_mac;
 
-    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW,
+    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD,
         "Bridge-Domain : pkt %s Recvd on AC %s \n", 
         pkt_mbuf_str(mbuf), ac->if_name);
 
     if (pkt_mbuf_get_starting_hdr (mbuf) != ETHERNET_HEADER) {
 
-        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD |DERR,
             "Error : Non-Ethernet pkt %s Recvd on AC %s, dropped\n", 
             pkt_mbuf_str(mbuf), ac->if_name);
 
@@ -441,7 +436,7 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
     /* Drop the untagged packet */
     if (!vlan_8021q_hdr) {
 
-        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DERR,
             "Error : Untagged pkt %s Recvd on AC %s is dropped\n", 
             pkt_mbuf_str(mbuf), ac->if_name);
 
@@ -454,7 +449,7 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
     /* If vlan id do not match AC's dot1q tag, drop the packet */
     if (vlan_id != ac->encap_8021q_tag) {
 
-        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD |DERR,
             "Error : Vlan id %d does not match AC's dot1q tag %d\n", 
             vlan_id, ac->encap_8021q_tag);
             
@@ -468,7 +463,7 @@ bd_ac_recv_pkt (dp_ctx_t *dp_ctx, dp_intf_t *ac, struct rte_mbuf *mbuf) {
 
     if (!bd_intf) {
 
-        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DFLOW | DERR,
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DERR,
             "Error : pkt %s dropped, AC %s is not a BD member anymore\n",
             pkt_mbuf_str(mbuf), ac->if_name);
 

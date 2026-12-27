@@ -12,7 +12,6 @@
 #include "../../libs/mtrie/atomic_mtrie.h"
 #include "../Interface/intf_cons.h"
 #include "../Interface/dp_intf.h"
-#include "../flows/flow_mgp_ipc.h"
 #include "../dp_ctx.h"
 #include "../dp_const.h"
 #include "../../libs/libtimer/WheelTimer.h"
@@ -206,8 +205,6 @@ fib_nh_dereference(dp_ctx_t *dp_ctx, fib_t *fib, fib_nh_t *nh) {
     if (nh->ref_count == 0) {
         assert (avltree_node_is_inuse(&fib->nhs, &nh->idx_glue));
         avltree_remove(&nh->idx_glue, &fib->nhs);
-        /* Flows using this nexthop are now stale */
-        dp_flow_mgr_ipc_send_l3_nh_del(dp_ctx, nh->cnhidx);
         fib_nh_schedule_gc(dp_ctx, nh);
     }
 }

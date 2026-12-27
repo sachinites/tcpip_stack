@@ -47,9 +47,6 @@
 
 extern graph_t *topo;
 
-extern void
-dp_flow_build_show_cli_tree(param_t *data_path);
-
 /* Command codes for show data-path subcommands */
 #define CMDCODE_SHOW_DP_VRF_TABLE        1
 #define CMDCODE_SHOW_DP_INTF_TABLE       2
@@ -851,9 +848,6 @@ dp_build_dp_show_cli_tree(param_t *node_name)
     static param_t data_path;
     init_param(&data_path, CMD, "data-path", NULL, NULL, INVALID, NULL, "Datapath information");
     libcli_register_param(node_name, &data_path);
-
-    /* show node <node-name> data-path flows */
-    dp_flow_build_show_cli_tree(&data_path);
 
     {
         /*show <node-name> data-path mac ...*/

@@ -17,7 +17,6 @@
 #include "../classifier/pkt_classifier.h"
 #include "../dp_const.h"
 #include "../dp_uapi.h"
-#include "../flows/flow_mgr.h"
 #include "../Layer2/bridge-domain/arp_sup_cache.h"
 #include "../../libs/libtimer/WheelTimer.h"
 
@@ -117,8 +116,6 @@ dp_delete_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf) {
 
     dp_intf_de_init_logging (intf);
 
-    dp_flow_mgr_destroy_intf_flows (dp_ctx, intf);
-
     if (intf->vrf)
         arp_entry_delete_by_interface(dp_ctx, intf->vrf->arp_table, intf);
 
@@ -203,8 +200,6 @@ dp_vlan_bind_port (dp_intf_t *vlan_intf, dp_intf_t *intf, DP_IntfL2Mode l2_mode)
 
     assert (intf->switchport);
 
-    dp_flow_mgr_delete_intf_flows (intf->dp_ctx, intf);
-
     if (l2_mode == DP_LAN_ACCESS_MODE) {
 
         assert(!intf->vlan_intf);
@@ -248,8 +243,6 @@ dp_vlan_unbind_port (dp_intf_t *vlan_intf,
     int i;
 
     assert (intf->switchport);
-
-    dp_flow_mgr_delete_intf_flows (intf->dp_ctx, intf);
 
     /* In access mode, clear the vlan_intf pointer */
     if (l2_mode == DP_LAN_ACCESS_MODE) {

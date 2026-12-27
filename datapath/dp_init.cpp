@@ -30,7 +30,6 @@
 #include <rte_ethdev.h>
 #include <assert.h>
 #include "dp_uapi.h"
-#include "flows/flow_mgr.h"
 #include "../libs/pkt-block/pkt_mbuf.h"
 #include "../libs/Numa/Numa.h"
 
@@ -203,8 +202,6 @@ dp_uapi_ctx_init(dp_ctx_t **_dp_ctx, void *arg, char *ctx_name)
     dp_table_gc_start(dp_ctx);
 
     dp_l2fwd_objects_init(dp_ctx);
-
-    dp_flow_mgr_init(dp_ctx);
 
     /* Netfilter (L3) and L2 protocol registration */
     nf_init_netfilters(&dp_ctx->nf_hook_db);
