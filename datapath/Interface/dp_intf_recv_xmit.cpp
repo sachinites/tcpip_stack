@@ -57,7 +57,7 @@ extern bool LinuxRtr;
 extern int cprintf (const char* format, ...);
 
 #define RX_RING_SIZE DP_DPDK_RX_RING_SIZE
-#define TX_RING_SIZE 1024
+#define TX_RING_SIZE DP_DPDK_TX_RING_SIZE
 
 extern void
 dp_promote_pkt_to_layer3(dp_ctx_t *dp_ctx,
@@ -163,12 +163,28 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
     uint16_t qid = (uint16_t)(__atomic_fetch_add(&dp_intf->tx_queue_selector,
                                 1, __ATOMIC_RELAXED) % dp_intf->dpdk_max_tx_queues);
 
+    /* Encapsulation is over by now. The driver may do the last free of this
+       mbuf, and it knows nothing about our private area, so release it here. */
+    pkt_mbuf_free_encap_data(mbuf);
+
+    /* rte_eth_tx_burst() consumes one reference, which the driver drops once
+       it reclaims the Tx descriptor. Caller still owns its own reference, so
+       take one more for the driver, before the driver can see the mbuf. */
+    pkt_mbuf_ref_inc(mbuf);
+
     rte_spinlock_lock(dp_intf->tx_q_spinlock[qid]);
 
     rc = rte_eth_tx_burst(dp_intf_get_dpdk_port_id(dp_intf),
                      qid, &mbuf, 1);
 
     rte_spinlock_unlock(dp_intf->tx_q_spinlock[qid]);
+
+    if (unlikely(rc == 0)) {
+        /* Tx ring is full, driver did not take the mbuf. Take back its reference */
+        pkt_mbuf_dereference(mbuf);
+        DP_INTF_STAT_INC(dp_intf, xmit_pkt_dropped);
+        return 0;
+    }
     
     #endif
 
@@ -392,19 +408,30 @@ dp_VlanPacketFlood (dp_intf_t *vlan_intf,
                     dp_intf_t *exempt_intf) {
 
     ethernet_hdr_t *eth_hdr = pkt_mbuf_get_ethernet_hdr(mbuf);
+    bool is_tagged = is_pkt_vlan_tagged (eth_hdr) != NULL;
 
-    if (is_pkt_vlan_tagged (eth_hdr)) {
+    /* Ports which want the frame as it is : trunk ports if the frame is
+       tagged, access ports otherwise */
+    vlan_send_pkt_out_all_trunk_ports (vlan_intf, mbuf, exempt_intf, is_tagged);
 
-        vlan_send_pkt_out_all_trunk_ports (vlan_intf, mbuf, exempt_intf, true);
-        untag_pkt_with_vlan_id(mbuf);
-        vlan_send_pkt_out_all_trunk_ports (vlan_intf, mbuf, exempt_intf, false);
+    /* Rest of the ports want the opposite tagging. NIC may still be reading
+       the frame sent above, so change the tag on a private copy only */
+    struct rte_mbuf *dup_mbuf = PKT_MBUF_DUP(mbuf);
+
+    if (!dup_mbuf) {
+        DP_INTF_STAT_INC(vlan_intf, xmit_pkt_dropped);
+        return;
+    }
+
+    if (is_tagged) {
+        untag_pkt_with_vlan_id(dup_mbuf);
     }
     else {
-
-        vlan_send_pkt_out_all_trunk_ports (vlan_intf, mbuf, exempt_intf, false);
-        tag_pkt_with_vlan_id(mbuf, vlan_intf->vlan_id);
-        vlan_send_pkt_out_all_trunk_ports (vlan_intf, mbuf, exempt_intf, true);
+        tag_pkt_with_vlan_id(dup_mbuf, vlan_intf->vlan_id);
     }
+
+    vlan_send_pkt_out_all_trunk_ports (vlan_intf, dup_mbuf, exempt_intf, !is_tagged);
+    pkt_mbuf_dereference(dup_mbuf);
 }
 
 static int 

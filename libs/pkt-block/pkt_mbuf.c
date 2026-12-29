@@ -129,6 +129,15 @@ pkt_mbuf_ref_inc(struct rte_mbuf *mbuf)
     rte_mbuf_refcnt_update(mbuf, 1);
 }
 
+void
+pkt_mbuf_free_encap_data(struct rte_mbuf *mbuf)
+{
+    pkt_mbuf_pvt_data_t *priv = pkt_mbuf_priv(mbuf);
+    if (priv == NULL || priv->encap_data == NULL) return;
+    free(priv->encap_data);
+    priv->encap_data = NULL;
+}
+
 uint8_t
 pkt_mbuf_dereference(struct rte_mbuf *mbuf)
 {
@@ -141,11 +150,8 @@ pkt_mbuf_dereference(struct rte_mbuf *mbuf)
 
     if (new_cnt == 0) {
         pkt_mbuf_pvt_data_t *priv = pkt_mbuf_priv(mbuf);
+        pkt_mbuf_free_encap_data(mbuf);
         if (priv) {
-            if (priv->encap_data) {
-                free(priv->encap_data);
-                priv->encap_data = NULL;
-            }
             priv->ingress_ifindex = 0;
             priv->pkt_id = 0;
         }

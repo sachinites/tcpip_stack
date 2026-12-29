@@ -24,6 +24,7 @@
 #include "dp_ctx.h"
 #include "dp_table_gc.h"
 #include "dp_const.h"
+#include "dp_ctrl.h"
 #include "Interface/dp_intf_store.h"
 #include "../libs/mtrie/atomic_mtrie.h"
 #include <rte_errno.h>
@@ -52,28 +53,37 @@ extern dp_intf_t *bd_flood_intf_create () ;
 
 #define MBUF_CACHE_SIZE 256
 
-/* RX descriptor mbuf demand + headroom for the datapath on this NUMA node. */
+/* RX + TX descriptor mbuf demand + headroom for the datapath on this NUMA node. */
 static uint32_t
 dp_mbuf_pool_max_size_for_numa(int numa_node)
 {
     uint16_t n_ports = rte_eth_dev_count_avail();
     uint32_t rx_ring_mbufs = 0;
+    uint32_t tx_ring_mbufs = 0;
     struct rte_eth_dev_info dev_info;
 
     for (uint16_t pid = 0; pid < n_ports; pid++) {
         int socket_id = rte_eth_dev_socket_id(pid);
         int port_numa = socket_id < 0 ? DEFAULT_NUMA_NODE : socket_id;
 
-        if (port_numa != numa_node)
+        if (rte_eth_dev_info_get(pid, &dev_info) != 0)
             continue;
 
-        if (rte_eth_dev_info_get(pid, &dev_info) != 0)
+        #ifdef USE_DPDK
+        /* Driver holds on to a transmitted mbuf until it reuses the Tx
+           descriptor, so a full Tx ring worth of mbufs can be away from the
+           pool for ever. Pkt can go out of a port on any NUMA node, so count
+           the Tx rings of all the ports. */
+        tx_ring_mbufs += (uint32_t)dev_info.max_tx_queues * DP_DPDK_TX_RING_SIZE;
+        #endif
+
+        if (port_numa != numa_node)
             continue;
 
         rx_ring_mbufs += (uint32_t)dev_info.max_rx_queues * DP_DPDK_RX_RING_SIZE;
     }
 
-    uint32_t total = rx_ring_mbufs + DP_MBUF_POOL_GRACE;
+    uint32_t total = rx_ring_mbufs + tx_ring_mbufs + DP_MBUF_POOL_GRACE;
     if (total < DP_MBUF_POOL_MIN_SIZE)
         total = DP_MBUF_POOL_MIN_SIZE;
 
