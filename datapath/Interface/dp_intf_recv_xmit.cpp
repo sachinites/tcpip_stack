@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <assert.h>
 #include <poll.h>
+#include <linux/if_tun.h>
 
 #include "../../libs/pkt-block/pkt_mbuf.h"
 #include "../../libs/c-hashtable/hashtable.h"
@@ -959,13 +960,107 @@ BDRmacInterface_SendPacketOut(dp_ctx_t *dp_ctx,
     return 0;
 }
 
+/* ================== Host Path ========================
+
+    TUN device HOST_PATH_INTF_NAME connects the datapath with the Linux TCP/IP
+    stack. It carries bare IP packets, there is no ethernet hdr. The device, its
+    addresses and routes are configured on Linux by the user. */
+
+/* -1 if the datapath is not attached to the TUN device */
+static int host_path_fd = -1;
+
+/* Datapath -> Linux. The pkt must start with the IPv4 hdr */
 static int
 HostPathInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *mbuf, uint32_t ctx)
 {
     (void)ctx;
     pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD,
-        "Pkt:%s Intf:%s\n", pkt_mbuf_str(mbuf), intf->if_name);  
-    return 0;
+        "Pkt:%s Intf:%s\n", pkt_mbuf_str(mbuf), intf->if_name);
+
+    if (host_path_fd < 0) return 0;
+
+    pkt_size_t pkt_size;
+    ip_hdr_t *ip_hdr = (ip_hdr_t *)pkt_mbuf_get_pkt(mbuf, &pkt_size);
+
+    /* Do not use pkt_size, short frames are followed by ethernet padding */
+    uint16_t ip_len = ntohs(ip_hdr->total_length);
+
+    if (ip_len > pkt_size || write(host_path_fd, ip_hdr, ip_len) != ip_len) {
+        DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
+        return -1;
+    }
+
+    DP_INTF_STAT_INC(intf, pkt_sent);
+    return ip_len;
+}
+
+/* Linux -> Datapath. Pkts sent by Linux are routed in the default VRF */
+static void *
+host_path_rx_thread(void *arg)
+{
+    dp_ctx_t *dp_ctx = (dp_ctx_t *)arg;
+    dp_intf_t *hpif = DP_HOST_PATH_INTF(dp_ctx);
+
+    while (1) {
+
+        struct rte_mbuf *mbuf = pkt_mbuf_alloc(dp_uapi_get_current_socket_mpool(dp_ctx));
+
+        if (!mbuf) {
+            usleep(1000);
+            continue;
+        }
+
+        uint8_t *pkt = rte_pktmbuf_mtod(mbuf, uint8_t *);
+        ssize_t n = read(host_path_fd, pkt, MAX_MTU);
+        dp_vrf_t *vrf = dp_look_up_vrf(dp_ctx, DEFAULT_VRF);
+
+        /* Linux also sends IPv6 pkts (ex : router solicitation), ignore them */
+        if (n >= (ssize_t)sizeof(ip_hdr_t) && (pkt[0] >> 4) == 4 && vrf) {
+
+            rte_pktmbuf_append(mbuf, (uint16_t)n);
+            pkt_mbuf_update_new_hdr_type(mbuf, IP_PROTO_IP_IN_IP);
+            pkt_mbuf_assign_pkt_id(mbuf);
+            DP_INTF_STAT_INC(hpif, pkt_recv);
+            layer3_ip_route_pkt(dp_ctx, vrf, hpif, mbuf);
+        }
+
+        pkt_mbuf_dereference(mbuf);
+    }
+
+    return NULL;
+}
+
+extern "C" void
+host_path_start(dp_ctx_t *dp_ctx)
+{
+    pthread_t thread;
+    struct ifreq ifr;
+    int fd = open("/dev/net/tun", O_RDWR);
+
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+    strncpy(ifr.ifr_name, HOST_PATH_INTF_NAME, IFNAMSIZ - 1);
+
+    if (fd < 0 || ioctl(fd, TUNSETIFF, &ifr) < 0) {
+
+        cprintf("Host path : Error : Failed to attach to %s : %s\n",
+            HOST_PATH_INTF_NAME, strerror(errno));
+        if (fd >= 0) close(fd);
+        return;
+    }
+
+    host_path_fd = fd;
+
+    if (pthread_create(&thread, NULL, host_path_rx_thread, (void *)dp_ctx)) {
+
+        cprintf("Host path : Error : Failed to create the Rx thread\n");
+        host_path_fd = -1;
+        close(fd);
+        return;
+    }
+
+    pthread_detach(thread);
+    cprintf("Host path : Attached to %s\n", HOST_PATH_INTF_NAME);
 }
 
 static int 

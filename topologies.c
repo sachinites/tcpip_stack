@@ -2061,6 +2061,7 @@ extern void Linux_listen_interfaces (dp_ctx_t *dp_ctx);
 extern void DPDK_PollInterfaces (dp_ctx_t *dp_ctx);
 extern void DPDK_PollInterfaces_load_balancing (dp_ctx_t *dp_ctx);
 extern void DPDK_ConfigureInterfaces(dp_ctx_t *dp_ctx);
+extern void host_path_start(dp_ctx_t *dp_ctx);
 }
 extern bool LinuxRtr;
 
@@ -2112,6 +2113,9 @@ Linux_Router_topology(void) {
     DPDK_PollInterfaces_load_balancing (linux_rtr->dp_ctx);
 
     #endif /* USE_DPDK_LOAD_BALANCE */
+
+    /* Connect with the Linux TCP/IP stack */
+    host_path_start(linux_rtr->dp_ctx);
 
     #endif /* USE_DPDK */
 

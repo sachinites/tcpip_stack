@@ -322,6 +322,12 @@ layer3_ip_route_pkt(dp_ctx_t *dp_ctx,
 
                     return;
                 }
+
+                case IP_PROTO_TCP:
+                    /* We have no TCP stack of our own, Linux terminates TCP */
+                    dp_send_pkt_out(dp_ctx, DP_HOST_PATH_INTF(dp_ctx), mbuf, 0);
+                    return;
+
                 default: ;
             }
 
