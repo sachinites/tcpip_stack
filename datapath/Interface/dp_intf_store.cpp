@@ -435,8 +435,7 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     dp_ctx->intf_table[HOST_PATH_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = HOST_PATH_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_HOST_PATH;
-    strncpy (Fake_dp_intf->if_name, HOST_PATH_INTF_NAME, strlen (HOST_PATH_INTF_NAME) -1);
-    Fake_dp_intf->if_name[strlen (HOST_PATH_INTF_NAME) -1] = '\0';
+    strncpy (Fake_dp_intf->if_name, HOST_PATH_INTF_NAME, sizeof (Fake_dp_intf->if_name) - 1);
     Fake_dp_intf->pkt_recv = 0;
     Fake_dp_intf->pkt_sent = 0;          
     Fake_dp_intf->xmit_pkt_dropped = 0;

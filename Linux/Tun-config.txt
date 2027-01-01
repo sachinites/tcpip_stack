@@ -1,0 +1,52 @@
+
+R1 (Linux)---------------------------------- R2 (DPDK)
+
+R1 :
+
+Assign ip 10.0.0.1/24 to ens160 :
+sudo ip addr add 10.0.0.1/24 dev ens160
+
+Create loopback lo1 in linux : 
+# Create interface
+sudo ip link add lo1 type dummy
+# Assign IP address
+sudo ip addr add 100.0.0.1/32 dev lo1
+# Bring interface UP
+sudo ip link set lo1 up
+# Verify
+ip addr show lo1
+
+Install route :
+sudo ip route add 100.0.0.2/32 via 10.0.0.3 dev ens160
+
+==================================================================
+
+R2 (Running DPDK)
+
+config LR interface vlan 10
+config LR interface vlan 10 ip-address 10.0.0.3 24
+config LR interface loopback lo0
+config LR interface loopback lo0 ip-address 100.0.0.2 32
+config LR router-id 100.0.0.2
+config LR interface ethernet eth0 switchport access vlan 10
+config LR rtm-route prefix 100.0.0.1/32 0 0 0 2 0 gateway 10.0.0.1 interface vlan10
+
+Verify : 
+R1 :
+ping -I 100.0.0.1 100.0.0.2
+R2 :
+run LR ping source-address 100.0.0.2 100.0.0.1
+
+================================================================
+
+R2 (Linux Config ):
+create a loopback interface with the IP address 100.0.0.2/32
+Create TUN interface hpif :
+sudo ip tuntap add dev hpif mode tun
+sudo ip link set hpif mtu 1400 up
+sudo ip addr add 100.0.0.2/32 dev hpif
+sudo ip route add 100.0.0.0/30 dev hpif src 100.0.0.2
+
+================================================================
+
+Now R2 can initiate TCP connection with Src 100.0.0.2 and Dst 100.0.0.1

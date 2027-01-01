@@ -221,6 +221,9 @@ send_xmit_out (dp_intf_t *intf, struct rte_mbuf *mbuf)
         return -1;
     }    
 
+    tcp_dump_send_logger(local_dp_ctx, intf,
+                         mbuf, pkt_mbuf_get_starting_hdr(mbuf));
+
     if (LinuxRtr) {
 
         #ifndef USE_DPDK
@@ -241,9 +244,6 @@ send_xmit_out (dp_intf_t *intf, struct rte_mbuf *mbuf)
     ev_dis_pkt_data->pkt = (unsigned char *)XCALLOC_BUFF(0, pkt_size);
     memcpy(ev_dis_pkt_data->pkt, pkt, pkt_size);
     ev_dis_pkt_data->pkt_size = pkt_size;
-
-    tcp_dump_send_logger(local_dp_ctx, intf,
-                         mbuf, pkt_mbuf_get_starting_hdr(mbuf));
 
     if (!pkt_q_enqueue(EV_DP(peer_dp_ctx), 
                        DP_PKT_Q(peer_dp_ctx),
@@ -985,6 +985,8 @@ HostPathInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mb
     /* Do not use pkt_size, short frames are followed by ethernet padding */
     uint16_t ip_len = ntohs(ip_hdr->total_length);
 
+    tcp_dump_send_logger(dp_ctx, intf, mbuf, ETH_TYPE_IPv4);
+
     if (ip_len > pkt_size || write(host_path_fd, ip_hdr, ip_len) != ip_len) {
         DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
         return -1;
@@ -1021,6 +1023,7 @@ host_path_rx_thread(void *arg)
             pkt_mbuf_update_new_hdr_type(mbuf, IP_PROTO_IP_IN_IP);
             pkt_mbuf_assign_pkt_id(mbuf);
             DP_INTF_STAT_INC(hpif, pkt_recv);
+            tcp_dump_recv_logger(dp_ctx, hpif, mbuf, ETH_TYPE_IPv4);
             layer3_ip_route_pkt(dp_ctx, vrf, hpif, mbuf);
         }
 
@@ -1048,6 +1051,17 @@ host_path_start(dp_ctx_t *dp_ctx)
         if (fd >= 0) close(fd);
         return;
     }
+
+    /* Log the pkts by default, same as physical interfaces */
+    dp_intf_t *hpif = DP_HOST_PATH_INTF(dp_ctx);
+    char log_file_name[128];
+
+    snprintf(log_file_name, sizeof(log_file_name), "logs/%s-%s.txt",
+        dp_ctx->ctx_name, hpif->if_name);
+    hpif->log_info.log_file = fopen(log_file_name, "w");
+    hpif->log_info.all = true;
+    hpif->log_info.recv = true;
+    hpif->log_info.send = true;
 
     host_path_fd = fd;
 

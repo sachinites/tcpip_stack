@@ -13,6 +13,8 @@ tcp_dump_recv_logger(
 
     int rc = 0 ;
     acl_action_t acl_action;
+    /* Private buffer, DP threads log concurrently */
+    unsigned char log_buffer[TCP_PRINT_BUFFER_SIZE];
 
     if (dp_ctx->log.all || 
         dp_ctx->log.recv ||
@@ -49,7 +51,7 @@ tcp_dump_recv_logger(
             return;
         }
    
-        rc = sprintf ((char *)dp_ctx->recv_log_buffer, 
+        rc = sprintf ((char *)log_buffer, 
                         "\npkt_id=%u %s(%s) <-- \n", 
                         pkt_mbuf_get_pkt_id(mbuf),
                         dp_ctx->ctx_name, intf->if_name);
@@ -59,7 +61,7 @@ tcp_dump_recv_logger(
                  log_file2,                /*Write the log to the interface log file*/
                  mbuf,                /*Pkt and Pkt size to be written in log file*/
                  hdr_type,                 /*Starting hdr type of the pkt*/
-                 dp_ctx->recv_log_buffer,  /*Buffer into which the formatted output 
+                 log_buffer,  /*Buffer into which the formatted output 
                                               is to be written*/
                  rc,                       /*write OFFset*/
                  TCP_PRINT_BUFFER_SIZE - rc);   /*Buffer Max Size*/
@@ -106,6 +108,8 @@ tcp_dump_send_logger(dp_ctx_t *dp_ctx,
 
     int rc = 0;
     acl_action_t acl_action;
+    /* Private buffer, DP threads log concurrently */
+    unsigned char log_buffer[TCP_PRINT_BUFFER_SIZE];
 
     if(dp_ctx->log.all || 
          dp_ctx->log.send ||
@@ -142,9 +146,9 @@ tcp_dump_send_logger(dp_ctx_t *dp_ctx,
             return;
         }
 
-        dp_ctx->send_log_buffer[0] = '\0';
+        log_buffer[0] = '\0';
         
-        rc = sprintf((char *)dp_ctx->send_log_buffer,
+        rc = sprintf((char *)log_buffer,
                 "\npkt_id=%u %s(%s) --> \n", 
                 pkt_mbuf_get_pkt_id(mbuf),
                 dp_ctx->ctx_name, intf->if_name);
@@ -154,7 +158,7 @@ tcp_dump_send_logger(dp_ctx_t *dp_ctx,
                  log_file2,                /*Write the log to the interface log file*/
                  mbuf,                /*Pkt and Pkt size to be written in log file*/
                  hdr_type,                 /*Starting hdr type of the pkt*/
-                 dp_ctx->send_log_buffer,  /*Buffer into which the formatted output is to be written*/
+                 log_buffer,  /*Buffer into which the formatted output is to be written*/
                  rc,                       /*write OFFset*/
                  TCP_PRINT_BUFFER_SIZE - rc);   /*Buffer Max Size*/
     }
