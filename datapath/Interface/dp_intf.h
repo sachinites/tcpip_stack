@@ -9,7 +9,7 @@
  *     GRE, loopback, virtual, etc.). Mirrors control-plane interface config.
  *   - Holds identifiers (port_id, if_type, if_name), L3 (vrf, IPv4/IPv6, mask),
  *     L2 (MAC, switchport, vlan_intf, vlan_id, vni_id, l2_mode, mports,
- *     vlan_bitmap), tunnel (gre_tunnel_dst_ip, virtual_port, olay_tunnel_intf),
+ *     vlan_bitmap), tunnel (gre_tunnel_src_ip, gre_tunnel_dst_ip),
  *     stats, logging, and dp_ctx/nbr_intf for topology.
  * =============================================================================
  */
@@ -32,7 +32,6 @@ typedef struct mtrie_ mtrie_t;
 typedef struct trap_rule_ trap_rule_t;
 typedef struct mac_table_ mac_table_t;
 typedef struct pkt_q_ pkt_q_t;
-typedef struct lflow_db_ lflow_db_t;
 
 /* For the links between interfaces (ac_intf, bd_intf, underlying_intf, mports ...).
  * dp_ev_dis may change or clear them at any time, so packet threads must load a link
@@ -100,7 +99,6 @@ typedef struct dp_intf_ {
     /* Attachment Circuit */
     struct dp_intf_ *bd_intf;       /* Pointer to parent BD  */
     uint16_t encap_8021q_tag;
-    mpls_lstack_t *lbl_stack;       /* If this AC is MPLS tunnel bridging domains */
     struct dp_intf_ *underlying_intf;
 
 
@@ -121,25 +119,16 @@ typedef struct dp_intf_ {
     /* Physical Properties */
     bool is_up;
 
-    /* If this is GRE tunnel intf, then its dest ip and virtual port*/
+    /* If this is GRE tunnel intf, then its src and dest ip */
     uint32_t gre_tunnel_src_ip;
     uint32_t gre_tunnel_dst_ip;
     bool is_tunnel_up;
-    struct dp_intf_ *virtual_port;
-
-    /* If this is Virtual port, then overlay tunnel interface */
-    struct dp_intf_ *olay_tunnel_intf;
 
     /* If it is a BD interface, then it owns a mac table and mac learning
         queue, and ARP Suppression Cache */
     mac_table_t *mac_table;
     pkt_q_t *lmac_queue;
     struct arp_sup_cache_ *arp_sup_cache_db;
-
-    /* Flows of the pkts received on this interface. L2 flows exist on L2 ports,
-        L3 flows on L3 interfaces (routed port, SVI, BD) */
-    struct rte_hash *l2_flow_db;
-    struct rte_hash *l3_flow_db;
 
     /* Logging */
     log_t log_info;

@@ -318,15 +318,6 @@ dp_print_interface(dp_intf_t *intf)
         cprintf("    Is Active ? %s", intf->is_tunnel_up ? "Y" : "N");
     }
 
-    if (intf->olay_tunnel_intf) {
-        if (!intf->gre_tunnel_dst_ip) {
-            cprintf("\n  Tunnel Configuration:\n");
-        }
-        cprintf("    Overlay Tunnel   : Port %u (%s)\n",
-                intf->olay_tunnel_intf->port_id,
-                intf->olay_tunnel_intf->if_name[0] ? intf->olay_tunnel_intf->if_name : "N/A");
-    }
-
     /* Stats */
     cprintf("\n  Packet Statistics:\n");
     cprintf("    RX Packets       : %-12" PRIu64 "  TX Packets       : %" PRIu64 "\n",
@@ -402,7 +393,7 @@ dp_print_l2_fwd_object(dp_ctx_t *dp_ctx, mac_fwd_object_t *obj)
 
         case L2_FWD_PORT: {
             dp_intf_t *oif = (obj->u.dp_intf < DP_MAX_INTF) ?
-                dp_ctx->intf_table[obj->u.dp_intf] : NULL;
+                dp_ctx->intf_table[obj->u.dp_intf].load(std::memory_order_acquire) : NULL;
             cprintf("ifindex=%u (%s)",
                     obj->u.dp_intf,
                     oif && oif->if_name[0] ? oif->if_name : "-");
@@ -417,7 +408,7 @@ dp_print_l2_fwd_object(dp_ctx_t *dp_ctx, mac_fwd_object_t *obj)
             dp_intf_t *vfif = obj->u.l2_flood.vfif;
             dp_intf_t *vlan_bd = obj->u.l2_flood.vlan_bd_port ?
                 ((obj->u.l2_flood.vlan_bd_port < DP_MAX_INTF) ?
-                    dp_ctx->intf_table[obj->u.l2_flood.vlan_bd_port] : NULL) :
+                    dp_ctx->intf_table[obj->u.l2_flood.vlan_bd_port].load(std::memory_order_acquire) : NULL) :
                 NULL;
             cprintf("vfif=%s  vlan_bd_port=%u (%s)",
                     vfif && vfif->if_name[0] ? vfif->if_name : "-",

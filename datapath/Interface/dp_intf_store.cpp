@@ -33,8 +33,21 @@ void
 dp_insert_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf) {
 
     assert(intf->port_id < DP_MAX_INTF);
-    assert(!dp_ctx->intf_table[intf->port_id]);
-    dp_ctx->intf_table[intf->port_id] = intf;
+
+    /* Release : a packet thread which finds intf also sees its initialized fields */
+    dp_intf_t *old_intf = dp_ctx->intf_table[intf->port_id].exchange(
+                                intf, std::memory_order_acq_rel);
+    assert(!old_intf);
+    (void)old_intf;
+}
+
+dp_intf_t *
+dp_remove_interface (dp_ctx_t *dp_ctx, uint32_t port_id) {
+
+    assert(port_id < DP_MAX_INTF);
+
+    return dp_ctx->intf_table[port_id].exchange(
+                nullptr, std::memory_order_acq_rel);
 }
 
 extern int cprintf (const char* format, ...);
@@ -52,7 +65,6 @@ dp_check_and_free_interface (dp_intf_t *intf) {
     }
 
     assert(!intf->vlan_bitmap);
-    assert(!intf->olay_tunnel_intf);
     assert(!intf->log_info.acc_lst_filter);
     assert (intf->if_type != DP_INTF_TYPE_PHY);
 
@@ -367,7 +379,6 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     
     // Rmac Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[RMAC_INTF_INDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = RMAC_INTF_INDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_RMAC;
     strncpy (Fake_dp_intf->if_name, RMAC_INTF_NAME, strlen (RMAC_INTF_NAME) -1);
@@ -377,10 +388,10 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // BD RMAC Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[BD_RMAC_INTF_INDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = BD_RMAC_INTF_INDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_BD_RMAC;
     strncpy (Fake_dp_intf->if_name, BDRMAC_INTF_NAME, strlen (BDRMAC_INTF_NAME) -1);
@@ -390,10 +401,10 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // Vlan Flood Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[VLAN_FLOOD_INDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = VLAN_FLOOD_INDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_VLAN_FLOOD;
     strncpy (Fake_dp_intf->if_name, VLAN_FLOOD_INTF_NAME, strlen (VLAN_FLOOD_INTF_NAME) -1);
@@ -403,10 +414,10 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // BD Flood Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[BD_FLOOD_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = BD_FLOOD_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_BD_FLOOD;
     strncpy (Fake_dp_intf->if_name, BD_FLOOD_INTF_NAME, strlen (BD_FLOOD_INTF_NAME) -1);
@@ -416,10 +427,10 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // NVE Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[NVE_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = NVE_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_NVE;
     strncpy (Fake_dp_intf->if_name, NVE_INTF_NAME, strlen (NVE_INTF_NAME) -1);
@@ -429,10 +440,10 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // Host Path Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[HOST_PATH_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = HOST_PATH_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_HOST_PATH;
     strncpy (Fake_dp_intf->if_name, HOST_PATH_INTF_NAME, sizeof (Fake_dp_intf->if_name) - 1);
@@ -441,21 +452,21 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // MPLS to BD Steering Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[MPLS_TO_BD_INTF_STEER_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = MPLS_TO_BD_INTF_STEER_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_MPLS_TO_BD_STEER;
     strncpy (Fake_dp_intf->if_name, MPLS_TO_BD_STEER_INTF_NAME, strlen (MPLS_TO_BD_STEER_INTF_NAME) -1);
     Fake_dp_intf->if_name[strlen (MPLS_TO_BD_STEER_INTF_NAME) -1] = '\0';
     Fake_dp_intf->pkt_recv = 0;
     Fake_dp_intf->pkt_sent = 0;         
-    Fake_dp_intf->is_up = true; 
+    Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // MPLS to VRF Steering Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[MPLS_TO_VRF_INTF_STEER_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = MPLS_TO_VRF_INTF_STEER_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_MPLS_TO_VRF_STEER;
     strncpy (Fake_dp_intf->if_name, MPLS_TO_VRF_STEER_INTF_NAME, strlen (MPLS_TO_VRF_STEER_INTF_NAME) -1);
@@ -465,21 +476,21 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // SRv6 to BD Steering Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[SRv6_TO_BD_STEER_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = SRv6_TO_BD_STEER_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_SRV6_TO_BD_STEER;
     strncpy (Fake_dp_intf->if_name, SRv6_TO_BD_STEER_INTF_NAME, strlen (SRv6_TO_BD_STEER_INTF_NAME) -1);
     Fake_dp_intf->if_name[strlen (SRv6_TO_BD_STEER_INTF_NAME) -1] = '\0';
     Fake_dp_intf->pkt_recv = 0;
     Fake_dp_intf->pkt_sent = 0;        
-    Fake_dp_intf->is_up = true;  
+    Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 
     // SRv6 to VRF Steering Interface
     Fake_dp_intf = (dp_intf_t *)XCALLOC2(0, 1, dp_intf_t);
-    dp_ctx->intf_table[SRv6_TO_VRF_INTF_STEER_IFINDEX] = Fake_dp_intf;
     Fake_dp_intf->port_id = SRv6_TO_VRF_INTF_STEER_IFINDEX;
     Fake_dp_intf->if_type = DP_INTF_TYPE_SRV6_TO_VRF_STEER;
     strncpy (Fake_dp_intf->if_name, SRv6_TO_VRF_STEER_INTF_NAME, strlen (SRv6_TO_VRF_STEER_INTF_NAME) -1);
@@ -489,4 +500,5 @@ dp_intf_create_fake_interfaces (dp_ctx_t *dp_ctx) {
     Fake_dp_intf->xmit_pkt_dropped = 0;
     Fake_dp_intf->recvd_pkt_dropped = 0;
     Fake_dp_intf->is_up = true;
+    dp_insert_interface (dp_ctx, Fake_dp_intf);
 }

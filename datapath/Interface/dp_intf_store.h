@@ -38,7 +38,12 @@ typedef struct dp_vrf_ dp_vrf_t;
 void
 dp_insert_interface (dp_ctx_t *dp_ctx, dp_intf_t *intf);
 
-/* Delink from dp_ctx::intf_table and schedule dp_delete_interface after
+/* Atomically delink from dp_ctx::intf_table. To be called on dp_ev_dis only. Returns
+ * the removed interface, or NULL. The caller must free it after a grace period. */
+dp_intf_t *
+dp_remove_interface (dp_ctx_t *dp_ctx, uint32_t port_id);
+
+/* intf must already be delinked from intf_table. Schedule dp_delete_interface after
  * DP_INTF_DELETE_GRACE_MS on the datapath wheel timer. */
 void
 dp_schedule_interface_delete (dp_ctx_t *dp_ctx, dp_intf_t *intf);

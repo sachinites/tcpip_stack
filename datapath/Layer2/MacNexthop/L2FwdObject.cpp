@@ -384,7 +384,7 @@ mpls_l2_steer_forwarding (dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj,
                 fwd_obj->u.steering.u_steer.steered_obj_ifindex);
             assert(pkt_mbuf_verify_pkt (mbuf, IP_PROTO_IP_IN_IP));
             /* Steer into VRF */
-            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[DP_INTF_TYPE_MPLS_TO_VRF_STEER], 
+            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[MPLS_TO_VRF_INTF_STEER_IFINDEX], 
                 mbuf, fwd_obj->u.steering.u_steer.steered_obj_ifindex);
             break;
         case STEER_INTO_BD:
@@ -394,7 +394,7 @@ mpls_l2_steer_forwarding (dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj,
                 fwd_obj->u.steering.u_steer.steered_obj_ifindex);
             assert(pkt_mbuf_verify_pkt (mbuf, ETHERNET_HEADER));
             /* Steer into BD */
-            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[DP_INTF_TYPE_MPLS_TO_BD_STEER], 
+            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[MPLS_TO_BD_INTF_STEER_IFINDEX], 
                 mbuf, fwd_obj->u.steering.u_steer.steered_obj_ifindex);
             break;
         default:
@@ -414,14 +414,14 @@ srv6_l2_steer_forwarding (dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj,
             assert (fwd_obj->u.steering.u_steer.steered_obj_ifindex );
             assert(pkt_mbuf_verify_pkt (mbuf, IP_PROTO_IP_IN_IP));
             /* Steer into VRF */
-            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[DP_INTF_TYPE_SRV6_TO_VRF_STEER], 
+            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[SRv6_TO_VRF_INTF_STEER_IFINDEX], 
                 mbuf, fwd_obj->u.steering.u_steer.steered_obj_ifindex);
             break;
         case STEER_INTO_BD:
             assert (fwd_obj->u.steering.u_steer.steered_obj_ifindex );
             assert(pkt_mbuf_verify_pkt (mbuf, ETHERNET_HEADER));
             /* Steer into BD */
-            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[DP_INTF_TYPE_SRV6_TO_BD_STEER], 
+            dp_send_pkt_out(dp_ctx, dp_ctx->intf_table[SRv6_TO_BD_STEER_IFINDEX], 
                 mbuf, fwd_obj->u.steering.u_steer.steered_obj_ifindex);
             break;
         default:

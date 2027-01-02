@@ -67,7 +67,7 @@ l2_switch_cached_intf_name(dp_ctx_t *dp_ctx, const mac_table_entry_t *entry)
     if (!ifindex || ifindex >= DP_MAX_INTF)
         return "Nil";
 
-    intf = __atomic_load_n(&dp_ctx->intf_table[ifindex], __ATOMIC_ACQUIRE);
+    intf = dp_ctx->intf_table[ifindex].load(std::memory_order_acquire);
     return intf ? intf->if_name : "Nil";
 }
 

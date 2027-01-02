@@ -203,7 +203,8 @@ dp_uapi_ctx_init(dp_ctx_t **_dp_ctx, void *arg, char *ctx_name)
 
     /* Initialize MAC table and lookup tables */
     init_mac_table(&(dp_ctx->mac_table), dp_ctx->ctx_name, NULL);
-    memset(dp_ctx->intf_table, 0, sizeof(dp_ctx->intf_table));
+    for (int i = 0; i < DP_MAX_INTF; i++)
+        dp_ctx->intf_table[i].store(nullptr, std::memory_order_relaxed);
     dp_init_vrf_table(dp_ctx);
     memset(dp_ctx->vlan_intf_table, 0, sizeof(dp_ctx->vlan_intf_table));
     dp_ctx->vlan_vni_ht.store(nullptr);

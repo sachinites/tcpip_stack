@@ -108,7 +108,7 @@ dp_bd_mac_table_clear(dp_ctx_t *dp_ctx, uint32_t bd_ifindex)
 static mac_table_entry_t *
 dp_bd_mac_lookup(dp_ctx_t *dp_ctx, uint32_t bd_ifindex, uint8_t *mac)
 {
-    return mac_table_lookup(dp_ctx->intf_table[bd_ifindex]->mac_table,
+    return mac_table_lookup(dp_ctx->intf_table[bd_ifindex].load(std::memory_order_acquire)->mac_table,
                             DEFAULT_VLAN_ID, mac);
 }
 
@@ -215,7 +215,7 @@ dp_mac_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg)
     if (dp_msg->component_type == BD_MAC_TABLE &&
         (mac_update_msg->bd_ifindex >= DP_MAX_INTF ||
          !dp_ctx->intf_table[mac_update_msg->bd_ifindex] ||
-         !dp_ctx->intf_table[mac_update_msg->bd_ifindex]->mac_table)) {
+         !dp_ctx->intf_table[mac_update_msg->bd_ifindex].load(std::memory_order_acquire)->mac_table)) {
 
         tracer(dp_ctx->dptr, DL2SW,
                "MAC update dropped, there is no BD with ifindex %u\n",
@@ -226,7 +226,7 @@ dp_mac_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg)
 
     mac_table = (dp_msg->component_type == MAC_TABLE) ?
                 dp_ctx->mac_table :
-                dp_ctx->intf_table[mac_update_msg->bd_ifindex]->mac_table;
+                dp_ctx->intf_table[mac_update_msg->bd_ifindex].load(std::memory_order_acquire)->mac_table;
 
     table_vlan = (dp_msg->component_type == BD_MAC_TABLE) ?
                  DEFAULT_VLAN_ID : mac_update_msg->table_vlan_id;
@@ -668,7 +668,7 @@ dp_intf_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg){
             }
 
             /* Delink from forwarding table; free after grace period on DP timer. */
-            dp_ctx->intf_table[msg->port_id] = NULL;
+            dp_remove_interface(dp_ctx, msg->port_id);
             dp_schedule_interface_delete(dp_ctx, intf);
             tracer (dp_ctx->dptr, DCONF,
                 "Interface port_id=%u delinked, delete scheduled in %d ms\n",
@@ -1257,7 +1257,7 @@ dp_arp_table_process_msg(dp_ctx_t *dp_ctx, dp_msg_t *dp_msg)
     }
 
     dp_intf_t *intf = (am->oif_ifindex < DP_MAX_INTF)
-                      ? dp_ctx->intf_table[am->oif_ifindex]
+                      ? dp_ctx->intf_table[am->oif_ifindex].load(std::memory_order_acquire)
                       : NULL;
 
     switch (am->op) {

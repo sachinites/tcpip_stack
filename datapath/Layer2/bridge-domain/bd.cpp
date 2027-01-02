@@ -161,11 +161,10 @@ bd_ac_create (dp_ctx_t *dp_ctx, uint32_t ifindex ) {
     ac->l2_mode = DP_LAN_ACCESS_MODE;
     ac->is_up = true;
 
-    bd_ac_set_name (ac, dp_ctx->intf_table[ifindex]->if_name);
-
     /* Look up the underlying physical interface */
     ac->underlying_intf = dp_ctx->intf_table[ifindex];
     assert (ac->underlying_intf);
+    bd_ac_set_name (ac, ac->underlying_intf->if_name);
     ac->dp_ctx = dp_ctx;
     /* Last, the AC is visible to the packet threads from now on */
     DP_INTF_PTR_STORE(ac->underlying_intf->ac_intf, ac);

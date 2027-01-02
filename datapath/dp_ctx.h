@@ -74,8 +74,10 @@ typedef struct dp_ctx_ {
     /* L2 MAC table */
     mac_table_t *mac_table;
 
-    /* Interface table indexed by port_id / ifindex */
-    dp_intf_t *intf_table[DP_MAX_INTF];
+    /* Interface table indexed by port_id / ifindex. Written by dp_ev_dis only,
+        packet threads read it without a lock. Load a slot once into a local
+        pointer, two loads of the same slot may return different values */
+    std::atomic<dp_intf_t *> intf_table[DP_MAX_INTF];
 
     /* VRF table indexed by vrf_id */
     dp_vrf_t *dp_vrf_table[DP_MAX_VRF];

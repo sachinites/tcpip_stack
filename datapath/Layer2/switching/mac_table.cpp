@@ -627,7 +627,7 @@ mac_table_fmt_one_oif(dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj,
         case L2_FWD_PORT:
         {
             dp_intf_t *oif = (fwd_obj->u.dp_intf < DP_MAX_INTF) ?
-                dp_ctx->intf_table[fwd_obj->u.dp_intf] : NULL;
+                dp_ctx->intf_table[fwd_obj->u.dp_intf].load(std::memory_order_acquire) : NULL;
             if (oif)
                 len = snprintf(buffer, buff_size, "%s", oif->if_name);
             else
@@ -666,13 +666,13 @@ mac_table_fmt_one_oif(dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj,
         case L2_FWD_MPLS_TUNNEL:
         {
             mpls_lstack_t *st = fwd_obj->u.mpls_tunnel.lbl_stk;
+            dp_intf_t *oif = dp_ctx->intf_table[fwd_obj->u.mpls_tunnel.oif_ifindex];
             int off = 0;
 
             if (!st || st->curr_index < 0) {
                 len = snprintf(buffer, buff_size,
                                "mpls(oif=%s nh=%u.%u.%u.%u)",
-                               dp_ctx->intf_table[fwd_obj->u.mpls_tunnel.oif_ifindex] ?
-                               dp_ctx->intf_table[fwd_obj->u.mpls_tunnel.oif_ifindex]->if_name : "-",
+                               oif ? oif->if_name : "-",
                                (fwd_obj->u.mpls_tunnel.nh_ip >> 24) & 0xFF,
                                (fwd_obj->u.mpls_tunnel.nh_ip >> 16) & 0xFF,
                                (fwd_obj->u.mpls_tunnel.nh_ip >> 8) & 0xFF,
@@ -682,8 +682,7 @@ mac_table_fmt_one_oif(dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj,
 
             off += snprintf(buffer, buff_size,
                             "mpls(oif=%s nh=%u.%u.%u.%u labels=",
-                            dp_ctx->intf_table[fwd_obj->u.mpls_tunnel.oif_ifindex] ?
-                            dp_ctx->intf_table[fwd_obj->u.mpls_tunnel.oif_ifindex]->if_name : "-",
+                            oif ? oif->if_name : "-",
                             (fwd_obj->u.mpls_tunnel.nh_ip >> 24) & 0xFF,
                             (fwd_obj->u.mpls_tunnel.nh_ip >> 16) & 0xFF,
                             (fwd_obj->u.mpls_tunnel.nh_ip >> 8) & 0xFF,
@@ -707,9 +706,10 @@ mac_table_fmt_one_oif(dp_ctx_t *dp_ctx, mac_fwd_object_t *fwd_obj,
             int off = 0;
             const char *oif_name = "-";
 
-            if (fwd_obj->u.srv6.oif_ifindex < DP_MAX_INTF &&
-                dp_ctx->intf_table[fwd_obj->u.srv6.oif_ifindex])
-                oif_name = dp_ctx->intf_table[fwd_obj->u.srv6.oif_ifindex]->if_name;
+            dp_intf_t *oif = (fwd_obj->u.srv6.oif_ifindex < DP_MAX_INTF) ?
+                dp_ctx->intf_table[fwd_obj->u.srv6.oif_ifindex].load(std::memory_order_acquire) : NULL;
+            if (oif)
+                oif_name = oif->if_name;
 
             off += snprintf(buffer, buff_size, "srv6(");
 

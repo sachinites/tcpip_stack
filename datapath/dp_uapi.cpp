@@ -338,7 +338,7 @@ arp_cli_resolve_ex_job_cbk(event_dispatcher_t *ev_dis, void *arg, uint32_t arg_s
     }
 
     dp_ctx = (dp_ctx_t *)ev_dis->app_data;
-    oif = (d->ifindex < DP_MAX_INTF) ? dp_ctx->intf_table[d->ifindex] : NULL;
+    oif = (d->ifindex < DP_MAX_INTF) ? dp_ctx->intf_table[d->ifindex].load(std::memory_order_acquire) : NULL;
     if (!oif) {
         free(d);
         return;

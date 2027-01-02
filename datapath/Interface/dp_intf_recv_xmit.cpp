@@ -510,33 +510,14 @@ GRETunnelInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_m
 static int 
 VirtualPort_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *mbuf, uint32_t ctx){
 
-    pkt_size_t pkt_size;
+    (void)ctx;
 
-    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD,
-        "Pkt:%s Intf:%s\n", pkt_mbuf_str(mbuf), intf->if_name); 
+    /* Overlay tunnels are not supported in the datapath */
+    pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DERR,
+        "Pkt:%s Intf:%s : Virtual port has no overlay tunnel, pkt dropped\n",
+        pkt_mbuf_str(mbuf), intf->if_name); 
 
-    if (!intf->olay_tunnel_intf || !intf->is_up) {
-        DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
-        return 0;
-    }
-    
-    assert (pkt_mbuf_get_starting_hdr(mbuf) == ETHERNET_HEADER);
-
-    ethernet_hdr_t *ethernet_hdr = 
-        ( ethernet_hdr_t *)pkt_mbuf_get_pkt(mbuf, &pkt_size);
-
-    vlan_8021q_hdr_t *vlan_8021q_hdr = 
-        is_pkt_vlan_tagged(ethernet_hdr);
-    
-    assert (vlan_8021q_hdr );
-
-    /* If vport is in trunk mode, then check if vlan id is part of trunk*/
-    if (!dp_is_vlan_member (intf->vlan_bitmap, (
-        GET_802_1Q_VLAN_ID(vlan_8021q_hdr)))) return 0;
-
-    DP_INTF_STAT_INC(intf, pkt_sent);
-
-    dp_send_pkt_out(dp_ctx, intf->olay_tunnel_intf, mbuf, (uint32_t)0);
+    DP_INTF_STAT_INC(intf, xmit_pkt_dropped);
     return 0;
 }
 
@@ -1098,7 +1079,7 @@ RmacInterface_SendPacketOut(dp_ctx_t *dp_ctx, dp_intf_t *intf, struct rte_mbuf *
     /* Rmac interface never recvs untagged pkt */
     assert ((vlan_8021q_hdr = is_pkt_vlan_tagged (eth_hdr)));
     /* Get the vlan interface from Context */
-    vlan_intf = (ctx < DP_MAX_INTF) ? dp_ctx->intf_table[ctx] : NULL;
+    vlan_intf = (ctx < DP_MAX_INTF) ? dp_ctx->intf_table[ctx].load(std::memory_order_acquire) : NULL;
     if (!vlan_intf || vlan_intf->if_type != DP_INTF_TYPE_VLAN) {
         vlan_intf = dp_look_up_interface_by_vlan_id(
                         dp_ctx,
@@ -1661,16 +1642,14 @@ dp_pkt_entry_point(dp_ctx_t *dp_ctx,
     }
 
     /* If packet is Recvd on GRE interface and pkt is vlan tagged, 
-        it means GRE is being used for VLAN extension */
+        it means GRE is being used for VLAN extension, which is not supported */
     else if (interface->if_type == DP_INTF_TYPE_GRE_TUNNEL &&
                 is_pkt_vlan_tagged (pkt_mbuf_get_ethernet_hdr(mbuf))) {
 
-        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD, "Pkt : %s : Being recieved on GRE Interface %s\n", 
-            pkt_mbuf_str(mbuf), interface->if_name);  
-
-        dp_pkt_entry_point (dp_ctx, interface->virtual_port->vrf,
-                            interface->virtual_port, 
-                            mbuf, 0);
+        pkt_tracer(mbuf, dp_ctx->dptr, DL2FWD | DERR,
+            "Pkt : %s : pkt dropped, Vlan tagged pkt recvd on GRE Interface %s\n", 
+            pkt_mbuf_str(mbuf), interface->if_name);
+        DP_INTF_STAT_INC(interface, recvd_pkt_dropped);
     }
 
     else if (interface->ip_addr){
@@ -2062,7 +2041,7 @@ Linux_dpdk_build_cpu_port_map(dp_ctx_t *dp_ctx, uint8_t *map_count_out) {
         if (dp_intf->if_type != DP_INTF_TYPE_PHY)
             continue;
 
-        uint8_t port_numa = system_port_get_numa_node(dp_intf->port_id);
+        uint8_t port_numa = system_port_get_numa_node(dp_intf_get_dpdk_port_id(dp_intf));
         if (port_numa >= numa_count) continue;
 
         numa_cpu_info_t *ni = &numa_info[port_numa];
