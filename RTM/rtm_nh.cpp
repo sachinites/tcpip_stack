@@ -191,6 +191,7 @@ rtm_nh_dereference(rtm_t *rtm, rtm_nh *nh) {
  * - Action
  * - Outgoing interface
  * - Gateway prefix
+ * - VPN service label
  * - Protocol-specific information
  * - MPLS label stack
  * 
@@ -245,6 +246,16 @@ rtm_nh_is_equal(rtm_nh* nh1, rtm_nh* nh2) {
     int prefix_cmp = cmn_prefix_compare(&nh1->prefix, &nh2->prefix);
     if (prefix_cmp != 0) {
         return prefix_cmp;
+    }
+
+    /* Compare VPN service label. Same remote PE with a different label is a different
+        nexthop. Without this check, when a PE changed the VPN label of its route :
+          - install of the new label failed as NEXTHOP_ALREADY_EXISTS
+          - uninstall could not tell the old label from the new one
+        bgp_rib_route_add() relies on it to replace the old label with the new one.
+        Therefore a route must be uninstalled with the same label it was installed with */
+    if (nh1->vpn_label != nh2->vpn_label) {
+        return (nh1->vpn_label < nh2->vpn_label) ? -1 : 1;
     }
 
     int8_t rc = rtm_nh_proto_is_equal (nh1->rtm_nh_proto, nh2->rtm_nh_proto);

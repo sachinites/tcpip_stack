@@ -625,7 +625,7 @@ mac_vrf_evpn_route_type2_delete (
         
         /* 1. Send Delete to RTM --> Mac (Redundant )*/
         mac_vrf_evpn_route_type2_remote_delete(
-                mac_vrf, mac_addr, ip_addr,
+                mac_vrf, mac_addr, ip_addr, MAC_VRF_VTEP_ANY,
                 MAC_VRF_TYPE2_WITHDRAW_SEQ_FORCE, true);
 
         /* ToDo : If the Delete was triggered by CLI command ( instead of BGP 
@@ -812,6 +812,7 @@ mac_vrf_evpn_route_type2_remote_delete(
         mac_vrf_t *mac_vrf,
         mac_addr_t *mac_addr,
         uint32_t ip_addr,
+        uint32_t vtep_ip,
         uint32_t withdraw_seq,
         bool withdraw_seq_present)
 {
@@ -838,6 +839,28 @@ mac_vrf_evpn_route_type2_remote_delete(
         tracer(node->cptr, DEVPN_DET,
                "EVPN Type-2 remote delete route %s ip %s skipped — not in RIB\n",
                mac_str, ip_str);
+        return;
+    }
+
+    /* type2_rib holds one route per MAC+IP, but several PEs can advertise the same
+        MAC+IP, each of them is a separate route in BGP Global RIB ( different RD ).
+        A PE can take back only its own route. Example : MAC is learnt from PE1, PE2
+        advertises it also and is ignored here ( same seq ). When PE2 withdraws or
+        changes its route ( = delete + add, see bgp_rib_route_add() ), PE1's route
+        must survive */
+    if ((evpn_rt->flags & EVPN_RT_F_REMOTE) &&
+        vtep_ip != MAC_VRF_VTEP_ANY &&
+        evpn_rt->vtep_ip != vtep_ip) {
+
+        char owner_str[16];
+        char vtep_str[16];
+
+        ip_ntop(evpn_rt->vtep_ip, (c_string)owner_str);
+        ip_ntop(vtep_ip, (c_string)vtep_str);
+        tracer(node->cptr, DEVPN,
+               "EVPN Type-2 remote delete route %s ip %s skipped — "
+               "withdrawn by VTEP %s, but learnt from VTEP %s\n",
+               mac_str, ip_str, vtep_str, owner_str);
         return;
     }
 

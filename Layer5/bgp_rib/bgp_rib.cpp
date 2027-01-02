@@ -15,6 +15,36 @@
 
 #define BGP_RIB_HT_MIN_SIZE  128
 
+/*
+ * BGP Global RIB
+ * ==============
+ *
+ * routes : hashtable, route identity ( bgp_nlri_key_identity() ) -> bgp_rib_entry_t
+ *
+ * Why the full NLRI is NOT the key :
+ *
+ * The label is carried inside the NLRI but it is a route attribute, not part of
+ * the route key. When a PE changes only the label of a route, GoBGP ( rightly )
+ * sends the new path alone, without withdrawing the old one. RFC 8277 sec 2.5 :
+ * the new UPDATE implicitly withdraws the old one.
+ *
+ * This RIB used to be keyed by the full NLRI, label included. Example, PE R3
+ * changes the label of 10.0.0.2/32 from 500 to 600 :
+ *
+ *   - 500 and 600 became two routes, red.inet.0 had both of them as ECMP and a
+ *     part of the traffic kept going out with the dead label 500.
+ *   - R3's later withdrawal carried 600, so 500 stayed in the RIB, RTM and FIB
+ *     for ever.
+ *
+ * Now there is one entry per route, and it remembers the full NLRI as it was
+ * received last, because the import callbacks and the show commands read the
+ * label from it.
+ */
+typedef struct bgp_rib_entry_ {
+    bgp_nlri_key_t  nlri;       /* Full NLRI, including label */
+    bgp_rib_attrs_t attrs;
+} bgp_rib_entry_t;
+
 typedef struct bgp_rib_ {
     uint8_t                 afi;
     uint8_t                 safi;
@@ -23,22 +53,52 @@ typedef struct bgp_rib_ {
     void                    *bgp_instance;
 } bgp_rib_t;
 
-static bgp_rib_attrs_t *
-bgp_rib_attrs_dup(const bgp_rib_attrs_t *attrs)
+static bgp_rib_entry_t *
+bgp_rib_entry_lookup(const bgp_rib_t *rib, const bgp_nlri_key_t *nlri)
 {
-    bgp_rib_attrs_t *copy;
+    bgp_nlri_key_t identity;
 
-    if (!attrs) {
-        return NULL;
+    bgp_nlri_key_identity(rib->afi, rib->safi, nlri, &identity);
+    return (bgp_rib_entry_t *)hashtable_search(rib->routes, (void *)&identity);
+}
+
+static void
+bgp_rib_entry_export(bgp_rib_t *rib,
+                     bgp_rib_entry_t *entry,
+                     bool is_add,
+                     uint16_t target_vrf_id)
+{
+    if (!rib->export_route) {
+        return;
     }
 
-    copy = (bgp_rib_attrs_t *)calloc(1, sizeof(*copy));
-    if (!copy) {
-        return NULL;
-    }
+    rib->export_route(rib->bgp_instance, rib->afi, rib->safi,
+                      &entry->nlri, &entry->attrs, is_add, target_vrf_id);
+}
 
-    memcpy(copy, attrs, sizeof(*copy));
-    return copy;
+/*
+ * Did anything change which the import callbacks use to install the route ?
+ * If you make an import callback use one more attribute, add it here as well,
+ * otherwise a change of that attribute leaves the old nexthop in RTM.
+ */
+static bool
+bgp_rib_import_data_changed(const bgp_rib_entry_t *entry,
+                            const bgp_nlri_key_t *nlri,
+                            const bgp_rib_attrs_t *attrs)
+{
+    const bgp_rib_attrs_t *old = &entry->attrs;
+
+    return !bgp_nlri_key_equal_fn((void *)&entry->nlri, (void *)nlri) || /* label */
+           strcmp(old->nexthop, attrs->nexthop) != 0 ||
+           strcmp(old->import_rt, attrs->import_rt) != 0 ||
+           old->med_present != attrs->med_present ||
+           old->med != attrs->med ||
+           old->evpn_label1_present != attrs->evpn_label1_present ||
+           old->evpn_label1 != attrs->evpn_label1 ||
+           old->pmsi_label_present != attrs->pmsi_label_present ||
+           old->pmsi_label != attrs->pmsi_label ||
+           old->mac_mobility_seq_present != attrs->mac_mobility_seq_present ||
+           old->mac_mobility_seq != attrs->mac_mobility_seq;
 }
 
 bgp_rib_t *
@@ -100,78 +160,100 @@ bgp_rib_set_export_route(bgp_rib_t *rib,
     rib->export_route = export_route;
 }
 
+/*
+ * Add a route, or replace it if the RIB already has an older version of it.
+ *
+ * Replace = uninstall the old version using its OLD label and attributes, then
+ * install the new one. The uninstall is a must : RTM sees PE + label + metric as
+ * the nexthop, so installing the new version on its own leaves the old nexthop
+ * behind and the two become ECMP. It is needed for EVPN Type-2/3 also, MAC VRF
+ * ignores an import for a route it already has ( same mobility seq / known PE ).
+ *
+ * FIB has a tiny gap between the delete and the add. Installing the new version
+ * first would not avoid it, RTM presentation sends deletes before adds anyway.
+ */
 bgp_rib_err_t
 bgp_rib_route_add(bgp_rib_t *rib,
                   const bgp_nlri_key_t *key,
                   const bgp_rib_attrs_t *attrs)
 {
-    bgp_rib_attrs_t *stored_attrs;
+    bgp_nlri_key_t identity;
     bgp_nlri_key_t *stored_key;
-    bgp_rib_attrs_t *existing;
+    bgp_rib_entry_t *entry;
 
     if (!rib || !key || key->wire_len == 0 || !attrs) {
         return BGP_RIB_ERR_NULL;
     }
 
-    existing = (bgp_rib_attrs_t *)hashtable_search(
-            rib->routes, (void *)key);
+    entry = bgp_rib_entry_lookup(rib, key);
 
-    if (existing) {
-        memcpy(existing, attrs, sizeof(*existing));
-        if (rib->export_route) {
-            rib->export_route(rib->bgp_instance, rib->afi, rib->safi,
-                              (bgp_nlri_key_t *)key, existing, true, 0);
+    if (entry) {
+
+        /* Uninstall before overwriting the entry, the export needs the old data.
+         * Skip it when nothing relevant changed : GoBGP replays all its routes
+         * when the monitor session reconnects, that must not flap the FIB. */
+        if (bgp_rib_import_data_changed(entry, key, attrs)) {
+            bgp_rib_entry_export(rib, entry, false, 0);
         }
+
+        entry->nlri = *key;
+        entry->attrs = *attrs;
+        bgp_rib_entry_export(rib, entry, true, 0);
         return BGP_RIB_OK;
     }
 
-    stored_key = bgp_nlri_key_dup(key);
+    bgp_nlri_key_identity(rib->afi, rib->safi, key, &identity);
+    stored_key = bgp_nlri_key_dup(&identity);
     if (!stored_key) {
         return BGP_RIB_ERR_NOMEM;
     }
 
-    stored_attrs = bgp_rib_attrs_dup(attrs);
-    if (!stored_attrs) {
+    /* Single allocation, hashtable_destroy() releases the values with free() */
+    entry = (bgp_rib_entry_t *)calloc(1, sizeof(*entry));
+    if (!entry) {
         bgp_nlri_key_free(stored_key);
         return BGP_RIB_ERR_NOMEM;
     }
 
-    if (!hashtable_insert(rib->routes, stored_key, stored_attrs)) {
+    entry->nlri = *key;
+    entry->attrs = *attrs;
+
+    if (!hashtable_insert(rib->routes, stored_key, entry)) {
         bgp_nlri_key_free(stored_key);
-        free(stored_attrs);
+        free(entry);
         return BGP_RIB_ERR_NOMEM;
     }
 
-    if (rib->export_route) {
-        rib->export_route(rib->bgp_instance, rib->afi, rib->safi,
-                          stored_key, stored_attrs, true, 0);
-    }
-
+    bgp_rib_entry_export(rib, entry, true, 0);
     return BGP_RIB_OK;
 }
 
+/*
+ * 'key' is the NLRI as it came in the withdrawal. Its label is meaningless and
+ * must be ignored ( RFC 8277 sec 2.4 ), so the route is searched by identity and
+ * uninstalled with the label and attributes stored in the RIB.
+ */
 bgp_rib_err_t
 bgp_rib_route_delete(bgp_rib_t *rib,
                      const bgp_nlri_key_t *key)
 {
-    bgp_rib_attrs_t *attrs;
+    bgp_nlri_key_t identity;
+    bgp_rib_entry_t *entry;
 
     if (!rib || !key || key->wire_len == 0) {
         return BGP_RIB_ERR_NULL;
     }
 
-    attrs = (bgp_rib_attrs_t *)hashtable_remove(
-            rib->routes, (void *)key);
-    if (!attrs) {
+    bgp_nlri_key_identity(rib->afi, rib->safi, key, &identity);
+    entry = (bgp_rib_entry_t *)hashtable_remove(
+            rib->routes, (void *)&identity);
+    if (!entry) {
         return BGP_RIB_ERR_NOT_FOUND;
     }
 
-    if (rib->export_route) {
-        rib->export_route(rib->bgp_instance, rib->afi, rib->safi,
-                          (bgp_nlri_key_t *)key, attrs, false, 0);
-    }
+    bgp_rib_entry_export(rib, entry, false, 0);
 
-    free(attrs);
+    free(entry);
     return BGP_RIB_OK;
 }
 
@@ -179,18 +261,15 @@ const bgp_rib_attrs_t *
 bgp_rib_route_lookup(const bgp_rib_t *rib,
                      const bgp_nlri_key_t *key)
 {
-    const bgp_rib_attrs_t *attrs;
-    bgp_rib_t *mutable_rib;
+    bgp_rib_entry_t *entry;
 
     if (!rib || !key || key->wire_len == 0) {
         return NULL;
     }
 
     /* Lock required; caller must treat returned pointer as ephemeral. */
-    mutable_rib = (bgp_rib_t *)rib;
-    attrs = (const bgp_rib_attrs_t *)hashtable_search(
-            rib->routes, (void *)key);
-    return attrs;
+    entry = bgp_rib_entry_lookup(rib, key);
+    return entry ? &entry->attrs : NULL;
 }
 
 typedef struct bgp_rib_export_all_ctx_ {
@@ -268,16 +347,15 @@ bgp_rib_route_walk(bgp_rib_t *rib,
     }
 
     do {
-        const bgp_nlri_key_t *key;
-        const bgp_rib_attrs_t *attrs;
+        const bgp_rib_entry_t *entry;
 
-        key = (const bgp_nlri_key_t *)hashtable_iterator_key(itr);
-        attrs = (const bgp_rib_attrs_t *)hashtable_iterator_value(itr);
-        if (!key || !attrs) {
+        entry = (const bgp_rib_entry_t *)hashtable_iterator_value(itr);
+        if (!entry) {
             break;
         }
 
-        if (cb(key, attrs, userdata) != 0) {
+        /* Hand over the full NLRI, the hashtable key has no label */
+        if (cb(&entry->nlri, &entry->attrs, userdata) != 0) {
             break;
         }
 
@@ -320,16 +398,15 @@ bgp_rib_print_routes(bgp_rib_t *rib, FILE *fp)
     }
 
     do {
-        const bgp_nlri_key_t *key =
-            (const bgp_nlri_key_t *)hashtable_iterator_key(itr);
-        const bgp_rib_attrs_t *attrs =
-            (const bgp_rib_attrs_t *)hashtable_iterator_value(itr);
+        const bgp_rib_entry_t *entry =
+            (const bgp_rib_entry_t *)hashtable_iterator_value(itr);
 
-        if (!key || !attrs) {
+        if (!entry) {
             break;
         }
 
-        bgp_nlri_wire_print_route(rib->afi, rib->safi, key, attrs, fp);
+        bgp_nlri_wire_print_route(rib->afi, rib->safi,
+                                  &entry->nlri, &entry->attrs, fp);
     } while (hashtable_iterator_advance(itr));
 
     free(itr);

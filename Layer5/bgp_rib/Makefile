@@ -6,6 +6,7 @@ CFLAGS ?= -g -Wall -Wextra -fpermissive -I../.. -I../../libs/c-hashtable $(SANIT
 
 # Hashtable lives in libs/libstd.a for the main project. Standalone test
 # links hashtable objects explicitly so it does not require libstd.
+# Must be compiled with g++ as in libstd, bgp_rib.cpp expects C++ linkage.
 HASHTABLE_OBJS = \
 	../../libs/c-hashtable/hashtable.o \
 	../../libs/c-hashtable/hashtable_itr.o
@@ -32,18 +33,22 @@ $(TARGET_LIB): $(OBJS)
 	ar rcs $(TARGET_LIB) $(OBJS)
 	@echo "BGP RIB library $(TARGET_LIB) compiled successfully"
 
+# The import callbacks in the library refer to RTM, MAC VRF and tracer, which are
+# not linked here. The test never calls those callbacks, so let them be unresolved.
+TEST_LDFLAGS = -no-pie -Wl,--unresolved-symbols=ignore-all
+
 $(TARGET_TEST): $(TARGET_LIB) $(TEST_OBJS) $(HASHTABLE_OBJS)
 	$(GCC) $(CFLAGS) $(SANITIZER_FLAGS) -o $(TARGET_TEST) \
-		$(TEST_OBJS) $(HASHTABLE_OBJS) -L. -lbgp_rib
+		$(TEST_OBJS) $(HASHTABLE_OBJS) -L. -lbgp_rib $(TEST_LDFLAGS)
 
 %.o: %.cpp
 	$(GCC) $(CFLAGS) -c -o $@ $<
 
 ../../libs/c-hashtable/hashtable.o: ../../libs/c-hashtable/hashtable.c
-	gcc $(CFLAGS) $(SANITIZER_FLAGS) -c ../../libs/c-hashtable/hashtable.c -o ../../libs/c-hashtable/hashtable.o
+	$(GCC) $(CFLAGS) $(SANITIZER_FLAGS) -c ../../libs/c-hashtable/hashtable.c -o ../../libs/c-hashtable/hashtable.o
 
 ../../libs/c-hashtable/hashtable_itr.o: ../../libs/c-hashtable/hashtable_itr.c
-	gcc $(CFLAGS) $(SANITIZER_FLAGS) -c ../../libs/c-hashtable/hashtable_itr.c -o ../../libs/c-hashtable/hashtable_itr.o
+	$(GCC) $(CFLAGS) $(SANITIZER_FLAGS) -c ../../libs/c-hashtable/hashtable_itr.c -o ../../libs/c-hashtable/hashtable_itr.o
 
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET_LIB) $(TARGET_TEST) bgp_rib_test.o bgp_rib_test.d

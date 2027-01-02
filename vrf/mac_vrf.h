@@ -84,11 +84,16 @@ mac_vrf_evpn_route_type2_remote_import(
 
 #define MAC_VRF_TYPE2_WITHDRAW_SEQ_FORCE  ((uint32_t)-1)
 
+/* vtep_ip : PE whose route is withdrawn, MAC_VRF_VTEP_ANY to delete the remote
+    route no matter which PE it was learnt from */
+#define MAC_VRF_VTEP_ANY  0
+
 void
 mac_vrf_evpn_route_type2_remote_delete(
         mac_vrf_t *mac_vrf,
         mac_addr_t *mac_addr,
         uint32_t ip_addr,
+        uint32_t vtep_ip,
         uint32_t withdraw_seq,
         bool withdraw_seq_present);
 

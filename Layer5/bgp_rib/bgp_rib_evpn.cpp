@@ -1061,6 +1061,7 @@ bgp_evpn_install_to_mac_vrf(mac_vrf_t *mac_vrf,
             mac_vrf_evpn_route_type2_remote_delete(mac_vrf,
                                                    (mac_addr_t *)&nlri->mac,
                                                    nlri->ip_addr,
+                                                   vtep_ip,
                                                    seq_no,
                                                    seq_present);
         }
@@ -1144,8 +1145,10 @@ bgp_global_rib_export_evpn_route_cb(void *ctx,
         return;
     }
 
-    if (is_add &&
-        !bgp_evpn_route_parse_nexthop(attrs->nexthop, &vtep_ip)) {
+    /* Needed on delete as well : MAC VRF deletes a Type-2 route only if it was
+     * learnt from this VTEP. attrs are the ones stored in the Global RIB, so the
+     * nexthop is always present, and it is the one used while installing. */
+    if (!bgp_evpn_route_parse_nexthop(attrs->nexthop, &vtep_ip)) {
         tracer(bgp_inst->tr, DRTM | DERR,
                "%s : [%s] : Failed to parse VTEP nexthop, "
                "%sInstallation Failed\n",
